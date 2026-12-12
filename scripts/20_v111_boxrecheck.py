@@ -220,6 +220,8 @@ def pair_gap(ea: dict, eb: dict) -> dict:
 
     `label` 沿用 v1.11 预登记口径（gap/CV：>2 separated、≤1 unresolved、其间
     marginal），**不因结果改阈值**；`t` 只作独立复核，不参与判据。
+    `gap_pct` 以 b 为分母；`gap_pct_a` 以 a 为分母（v1.11 的 verdict 用的是
+    后者，两个口径差 0.3pp 量级，都留可避免对读时误以为改了口径）。
     """
     if not ea.get("n") or not eb.get("n"):
         return {"ok": False, "why": "缺档"}
@@ -232,9 +234,10 @@ def pair_gap(ea: dict, eb: dict) -> dict:
     if not np.isfinite(noise) or noise <= 0:
         return {"ok": False, "why": "无噪声标尺"}
     rel = 100.0 * gap / abs(eb["mean"])
+    rel_a = 100.0 * gap / abs(ea["mean"])
     ratio = rel / noise
     return {"ok": True, "mean_a": ea["mean"], "mean_b": eb["mean"], "gap": gap,
-            "gap_pct": rel, "se": se,
+            "gap_pct": rel, "gap_pct_a": rel_a, "se": se,
             "t": (gap / se if np.isfinite(se) and se > 0 else float("nan")),
             "noise_pct": noise, "gap_over_noise": ratio,
             "label": ("unresolved" if ratio <= 1.0 else
@@ -352,16 +355,18 @@ def make_figure(summary: dict) -> None:
     specs = [("cl_rms", "Cl_rms", 0, 0), ("cd_mean", "Cd", 0, 1),
              ("uz_rel_mean", "uz_rel (window mean)", 1, 0),
              ("band_A_frac", "Mode A band frac", 1, 1)]
-    colors = {"8D": "#c0392b", "6D": "#2980b9"}
+    colors = {"8D": "#c0392b", "6D": "#2980b9", "4D": "#16a085"}
+    nz_of = {v: k for k, v in NZ_LABEL.items()}
     for key, title, i, j in specs:
         a = axes[i, j]
         for lab, ws in arms.items():
             t = [(w["t_start"] + w["t_end"]) / 2 for w in ws]
             v = [w.get(key) for w in ws]
             a.plot(t, v, "o-", ms=4, lw=1.4, color=colors.get(lab),
-                   label=f"Lz={lab} (nz={NZ_8D if lab == '8D' else NZ_6D})")
-        # v1.10 单窗参照（40–50T）
-        ref = {"8D": V110_REF[NZ_8D]["cl_rms"], "6D": V110_REF[NZ_6D]["cl_rms"]}
+                   label=f"Lz={lab} (nz={nz_of.get(lab, '?')})")
+        # v1.10 单窗参照（40–50T）：哪档有单窗数据就画哪档
+        ref = {lab: V110_REF[nz_of[lab]]["cl_rms"] for lab in arms
+               if lab in nz_of and nz_of[lab] in V110_REF}
         if key == "cl_rms":
             for lab, y in ref.items():
                 a.axhline(y, color=colors.get(lab), ls=":", lw=1.0, alpha=0.7)

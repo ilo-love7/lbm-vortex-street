@@ -1,0 +1,160 @@
+"""v1.14 阻塞解耦的纯函数与判据测试。
+
+守三件事：
+1. β 与高度是**互为反函数**（否则"匹配阻塞"只是嘴上说）；
+2. 质量守恒口径在 r=1 时退化为几何 β，且同 H 相减能对消势流项；
+3. 解释比的四档标签在边界上不互相吞掉，外推只标事实、不改标签。
+"""
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(scope="module")
+def v114():
+    spec = importlib.util.spec_from_file_location(
+        "v114_blockmatch", ROOT / "scripts" / "22_v114_blockmatch.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# ---------------------------------------------------------------- β 与高度
+def test_h_eff_free_slip_and_noslip_agree(v114):
+    assert v114.h_eff(80) == 79.0
+    assert v114.h_eff(80, "no_slip") == 79.0
+    assert v114.h_eff(80, "periodic") == 80.0
+    with pytest.raises(ValueError):
+        v114.h_eff(2)
+
+
+def test_beta_geom_uses_effective_height(v114):
+    # 16/79 而不是 16/80：v1.12 写 d/ny=0.2，本算例统一到 79 lu
+    assert v114.beta_geom(80) == pytest.approx(16.0 / 79.0)
+    assert v114.beta_geom(80) == pytest.approx(0.2025316, abs=1e-6)
+
+
+def test_height_for_beta_roundtrips(v114):
+    for ny in (61, 62, 80, 120):
+        b = v114.beta_geom(ny)
+        got = v114.height_for_beta(b)
+        assert got["ny"] == ny, (ny, got)
+        assert got["resid_pct"] < 1e-9
+
+
+def test_height_for_beta_monotone_and_residual(v114):
+    # β 越大高度越小（单调、无跳变），且残差随 β 连续
+    lo = v114.height_for_beta(0.30)
+    hi = v114.height_for_beta(0.15)
+    assert lo["ny"] < hi["ny"]
+    for tgt in (0.2025316, 0.26689, 0.30):
+        got = v114.height_for_beta(tgt)
+        assert got["resid_pct"] < 50.0 * (1.0 / got["ny"])
+    with pytest.raises(ValueError):
+        v114.height_for_beta(float("nan"))
+
+
+def test_height_for_beta_tie_prefers_smaller_ny(v114):
+    # 目标正好落在两档中点时取较小 ny（更省算），且行为可预测
+    b61, b62 = v114.beta_geom(61), v114.beta_geom(62)
+    mid = 0.5 * (b61 + b62)
+    got = v114.height_for_beta(mid)
+    assert got["ny"] in (61, 62)
+    assert got["resid"] <= 0.5 * abs(b61 - b62) + 1e-12
+
+
+# ---------------------------------------------------------------- 通量口径
+def test_flux_beta_degenerates_to_geom(v114):
+    assert v114.flux_beta(0.2, 1.0) == pytest.approx(0.2)
+    # r>1 时给出正增量：0.2025 + (1 − 1/1.0688) ≈ 0.26689
+    v = v114.flux_beta(v114.beta_geom(80), 1.0687890321284872)
+    assert v == pytest.approx(0.26689, abs=1e-4)
+
+
+def test_flux_beta_handles_bad_input(v114):
+    assert np.isnan(v114.flux_beta(0.2, float("nan")))
+    assert np.isnan(v114.flux_beta(0.2, 0.0))
+
+
+def test_wall_blockage_shift_cancels_potential_part(v114):
+    # 同 H 下两档相减：若两档 r 相同（势流部分一样），Δβ 必须为 0
+    sh = v114.wall_blockage_shift(1.05, 1.05)
+    assert sh["delta_beta"] == pytest.approx(0.0)
+    assert sh["delta_star"] == pytest.approx(0.0)
+    # 有壁面边界层时 r 更大 ⇒ Δβ>0，且 Δδ* = H/2·Δβ
+    sh2 = v114.wall_blockage_shift(1.0688, 1.02)
+    assert sh2["delta_beta"] > 0
+    assert sh2["delta_star"] == pytest.approx(79.0 / 2.0 * sh2["delta_beta"])
+    # r_free 更大（自由档反而更堵）时给负值——符号如实，不 clip
+    assert v114.wall_blockage_shift(1.02, 1.0688)["delta_beta"] < 0
+
+
+# ---------------------------------------------------------------- 直线预测
+def test_line_at_and_slope(v114):
+    assert v114.line_at(0.0, 0.0, 1.0, 2.0, 0.5) == pytest.approx(1.0)
+    assert v114.line_slope(0.2, 1.0, 0.3, 1.5) == pytest.approx(5.0)
+    with pytest.raises(ValueError):
+        v114.line_at(0.2, 1.0, 0.2, 2.0, 0.3)
+
+
+def test_predict_at_se_and_extrapolation_flag(v114):
+    r = v114.predict_at(0.2, 1.0, 0.26, 1.06, 0.23, se1=0.001, se2=0.002)
+    w = (0.23 - 0.2) / 0.06
+    assert r["pred"] == pytest.approx(1.0 + 0.06 * w)
+    assert r["se"] == pytest.approx(np.hypot((1 - w) * 0.001, w * 0.002))
+    assert r["extrapolated"] is False
+    # 超出 [x1,x2] 只标事实
+    out = v114.predict_at(0.2, 1.0, 0.26, 1.06, 0.28, 0.001, 0.002)
+    assert out["extrapolated"] is True
+    assert out["pred"] > 1.06
+
+
+def test_explain_share_four_labels(v114):
+    assert v114.explain_share(1.10, 1.00, 1.05)["label"] == "blockage_overshoots"
+    assert v114.explain_share(1.04, 1.00, 1.05)["label"] == "blockage_dominant"
+    assert v114.explain_share(1.025, 1.00, 1.05)["label"] == "mixed"
+    assert v114.explain_share(1.01, 1.00, 1.05)["label"] == "wall_model_dominant"
+    # 负增量（B 反而更低）时比值仍按定义算，标签如实
+    assert v114.explain_share(0.98, 1.00, 0.99)["label"] == "blockage_overshoots"
+
+
+def test_explain_share_degenerate(v114):
+    r = v114.explain_share(1.0, 1.0, 1.0)
+    assert r["label"] == "degenerate"
+    assert np.isnan(r["share"])
+
+
+def test_residual_verdict_three_levels(v114):
+    assert v114.residual_verdict(1.10, 1.00, 0.02)["label"] == "wall_extra"
+    assert v114.residual_verdict(1.01, 1.00, 0.02)["label"] == "within_noise"
+    assert v114.residual_verdict(1.03, 1.00, 0.02)["label"] == "marginal"
+    # 噪声为 0/NaN 时不假装能判
+    assert v114.residual_verdict(1.1, 1.0, float("nan"))["label"] == "no_noise"
+
+
+# ---------------------------------------------------------------- 协议守则
+def test_cache_paths_do_not_collide(v114):
+    v114.ARMS["free62"]["ny"] = 61
+    v114.ARMS["free80p"]["ny"] = 80
+    p62, p80 = v114.cache_path("free62"), v114.cache_path("free80p")
+    assert p62 != p80
+    assert "ny61" in p62.name and "t70" in p62.name
+    assert "ny80" in p80.name and "t50" in p80.name
+
+
+def test_load_arm_falls_back_to_glob(v114, tmp_path, monkeypatch):
+    # ny 尚未反解（None）时，cache_path 会给 "auto"，此时必须靠 glob 找到实体文件
+    d = tmp_path / "cache"
+    d.mkdir()
+    f = d / f"v114_3d_re250_nz{v114.NZ}_ny61_t70_free62.json"
+    f.write_text('{"arm": "free62", "wall": {"ny": 61}}', encoding="utf-8")
+    monkeypatch.setattr(v114, "CACHE", d)
+    v114.ARMS["free62"]["ny"] = None
+    r = v114._load_arm("free62")
+    assert r is not None and r["wall"]["ny"] == 61
