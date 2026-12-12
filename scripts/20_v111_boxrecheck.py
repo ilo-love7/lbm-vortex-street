@@ -254,6 +254,20 @@ def pairwise_pairs(ens: dict) -> dict:
     return out
 
 
+def pairs_overall_label(pairs: dict) -> str:
+    """三档配对的联合标签（v1.13）：只有当**全部**配对都 unresolved 才说"盒长
+    在 4D–8D 之间读不出来"。任一 separated 就说明盒长有可判效应，不能一口否掉。
+    """
+    labels = [p["label"] for p in pairs.values() if p.get("ok")]
+    if not labels:
+        return "incomplete"
+    if all(l == "unresolved" for l in labels):
+        return "all_pairs_unresolved"
+    if any(l == "separated" for l in labels):
+        return "separated_exists"
+    return "marginal_exists"
+
+
 def late_stats(row: dict, n_late: int = N_LATE) -> dict:
     """末 N 窗的力/谱读数（与 v1.9 的 late 口径对齐，但窗更短）。"""
     ws = record_windows(row)[-n_late:]
@@ -315,6 +329,7 @@ def summarize() -> dict:
     }
     # v1.13：三档两两配对（4D↔8D 是 v1.10 的"纯盒长对"）
     summary["pairs"] = pairwise_pairs(summary["ensembles"])
+    summary["pairs_label"] = pairs_overall_label(summary["pairs"])
     out = RESULTS / "v111_boxrecheck.json"
     out.write_text(json.dumps(summary, ensure_ascii=False, indent=1,
                               default=v17._q), encoding="utf-8")

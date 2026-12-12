@@ -304,3 +304,16 @@ def test_v110_reference_has_four_d(v111):
     assert v111.V110_REF[64]["cl_rms"] == pytest.approx(ref["cl_rms"])
     assert v111.V110_REF[64]["cd_mean"] == pytest.approx(ref["cd"])
     assert v111.NZ_LABEL[64] == "4D"
+
+
+def test_pairs_overall_label_requires_all_unresolved(v111):
+    """联合标签（v1.13）：全 unresolved 才允许说"盒长读不出来"。"""
+    u = {"ok": True, "label": "unresolved"}
+    assert v111.pairs_overall_label({"a": u, "b": u}) == "all_pairs_unresolved"
+    assert v111.pairs_overall_label(
+        {"a": u, "b": {"ok": True, "label": "marginal"}}) == "marginal_exists"
+    assert v111.pairs_overall_label(
+        {"a": u, "b": {"ok": True, "label": "separated"}}) == "separated_exists"
+    # 缺档不能算"全 unresolved"
+    assert v111.pairs_overall_label({"a": {"ok": False, "why": "缺档"}}) == "incomplete"
+    assert v111.pairs_overall_label({}) == "incomplete"
