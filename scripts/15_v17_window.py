@@ -197,15 +197,40 @@ def run_2d(re: float, ny: int = NY20, t_trans: float = T_TRANS) -> dict:
             "st_lit": _q(literature_st(re))}
 
 
+# ---------------------------------------------------------------- 只读重试
+def readonly_retry(fn, tries: int = 5, wait_s: float = 2.0, label: str = ""):
+    """只读诊断（macros/谱/相关）失败时重试。
+
+    只读诊断不推进动力学，重试是安全的；反过来，step 级失败绝不能重试
+    （会重复一次碰撞-迁移）。引入它的原因：提交额度紧张的机器上，这些
+    函数里的全场临时数组会偶发 MemoryError，而一小时的仿真不该因此白跑。
+    """
+    import time as _time
+    last = None
+    for k in range(max(1, tries)):
+        try:
+            return fn()
+        except MemoryError as exc:      # noqa: PERF203 —— 只此一种可重试
+            last = exc
+            if k + 1 < tries:
+                print(f"  [retry] {label} MemoryError，第 {k+1} 次，等 {wait_s}s",
+                      flush=True)
+                _time.sleep(wait_s)
+    raise last
+
+
 # ---------------------------------------------------------------- 多窗 3D
 def run_3d_windowed(re: float, nz: int = NSPAN6, ny: int = NY20,
                     t_trans: float = T_TRANS, t_rec: float = T_REC,
-                    tag: str = "t40", case_extra: dict | None = None) -> dict:
+                    tag: str = "t40", case_extra: dict | None = None,
+                    probe=None) -> dict:
     """跑满 t_trans+t_rec，全程记录力与 uz_rel，在每个 10T 窗末抓谱/相关。
 
     `t_rec` 暴露出来只为 smoke 能跑 0.4T；生产永远用默认的 10T。
     `case_extra` 是 v1.9 加的消融开关（trip / trip_seed / top_bottom）；
     默认 None 时完全沿用历史构造路径，输出必须逐位相同。
+    `probe(t_over_T, sim)` 是 v1.12 加的只读探针（每 UZ_EVERY 步调一次，
+    用于壁面速度剖面）；默认 None 时连调用都不发生，不影响任何历史读数。
     """
     kw = dict(ny=ny, nz=nz, re=re, **GEO)
     if case_extra:
@@ -239,15 +264,17 @@ def run_3d_windowed(re: float, nz: int = NSPAN6, ny: int = NY20,
         cl[it] = fy / qf
         fz[it] = abs(fzk) / qf
         if it % UZ_EVERY == 0:
-            sm = sim.sample_metrics()
+            sm = readonly_retry(sim.sample_metrics, label="sample_metrics")
             uz_t.append(it / T)
             uz_val.append(sm["uz_rel"])
+            if probe is not None:
+                probe(it / T, sim)
         j = stop_to_j.get(it + 1)
         if j is not None:
             # 两次诊断各做一次全场宏量（4×19.6 MB）。**分开做并显式释放**：
             # v1.7 首跑在 t≈40T 的第 4 个窗末出现 numpy 1.11 MiB 分配失败，
             # 根因未完全查清；把两次 78 MB 峰值拆开并 gc，是最保守的修法。
-            spec = sim.spanwise_spectrum()
+            spec = readonly_retry(sim.spanwise_spectrum, label="spectrum")
             s0 = spec["stations"][0]
             be = mode_band_energy(s0["power"], spec["nz"], spec["d"])
             snaps[j] = {
@@ -263,14 +290,14 @@ def run_3d_windowed(re: float, nz: int = NSPAN6, ny: int = NY20,
             }
             del spec, s0, be
             gc.collect()
-            corr = sim.spanwise_correlation()
+            corr = readonly_retry(sim.spanwise_correlation, label="corr")
             c0 = corr["stations"][0]
             snaps[j]["corr"] = {"Lc_over_d": c0.get("Lc_over_d"),
                                 "r0": c0.get("r0"), "valid": c0.get("valid")}
             del corr, c0
             gc.collect()
 
-    rho, ux, uy, uz = sim.macros()
+    rho, ux, uy, uz = readonly_retry(sim.macros, label="macros")
     rf = rho[:, sim.fluid]
     tau_t = np.asarray(uz_t, float)
     tau_v = np.asarray(uz_val, float)

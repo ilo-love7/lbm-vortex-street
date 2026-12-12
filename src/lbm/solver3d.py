@@ -21,7 +21,9 @@ Re=250 的残余 +4.71% 仍随 Re 增长。这些残余究竟是「2D 约束误�
 """
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import numpy as np
 
@@ -182,14 +184,36 @@ class Solver3D:
             rng = np.random.default_rng(c.trip_seed)
             uy += c.trip * rng.standard_normal(uy.shape)
             uz += c.trip * rng.standard_normal(uz.shape)
-        self.f = equilibrium3d(rho, ux, uy, uz)
+        eq = equilibrium3d(rho, ux, uy, uz)
+        del rho, ux, uy, uz
+        # 场数组默认是匿名内存（占系统提交额度）；设 LBM_MMAP_DIR 时改用
+        # 文件映射——文件页不计入提交额度，用于提交额度吃紧的机器上跑大 nz。
+        # 两种方式数值路径完全相同（同 dtype/同 layout），单测逐位核对。
+        mmap_dir = os.environ.get("LBM_MMAP_DIR", "")
+        if mmap_dir:
+            mm = Path(mmap_dir)
+            mm.mkdir(parents=True, exist_ok=True)
+            shape = eq.shape
+            self.f = np.memmap(mm / f"f_nz{c.nz}.bin", dtype=np.float64,
+                               mode="w+", shape=shape)
+            self.f[:] = eq
+            del eq
+            self.f_new = np.memmap(mm / f"fnew_nz{c.nz}.bin", dtype=np.float64,
+                                   mode="w+", shape=shape)
+            self._mmap = True
+        else:
+            self.f = eq
+            self.f_new = np.empty_like(self.f)
+            self._mmap = False
         self.f[:, self.solid] = 0.0
-        self.f_new = np.empty_like(self.f)
 
         table = build_link_table3d(self.fluid, self.solid, self.cyl,
                                    c.cx_c, c.cy, c.radius, bouzidi=c.bouzidi)
         self._tab = table
         self._out_f = np.zeros((c.nz, 3))
+        # 出口边界的每步临时量预分配：每步 new (nz,ny,19) 临时数组在
+        # nz=128 时是 1.5 MiB，提交额度紧张时会在这一步撞 MemoryError。
+        self._out_buf = np.empty((c.nz, c.ny, NL3))
 
         self._sigma_x = np.zeros(c.nx)
         w = int(c.sponge_width)
@@ -280,7 +304,12 @@ class Solver3D:
             return
         u = self.case.u_in
         f = self.f_new
-        f[:, :, -1, :] -= u * (f[:, :, -1, :] - f[:, :, -2, :])
+        # f[-1] -= u * (f[-1] - f[-2])：用预分配缓冲消掉每步临时数组，
+        # 逐位等价（同一元素同一运算顺序），单测 np.array_equal 守住。
+        buf = self._out_buf
+        np.subtract(f[:, :, -1, :], f[:, :, -2, :], out=buf)
+        buf *= u
+        f[:, :, -1, :] -= buf
 
     # ---------- 观测 ----------
     def force(self):
