@@ -2,7 +2,7 @@
 
 从零实现**二维格子 Boltzmann（D2Q9 + BGK）**流体求解器：圆柱绕流卡门涡街，Re=50–200 参数扫描，升阻力系数与 Strouhal 数对照文献经验式。
 
-> 博远线上科研提案 N5 ｜ 流体/CFD ｜ 数值仿真 ｜ v1.10.0 ｜ 2026-11-24
+> 博远线上科研提案 N5 ｜ 流体/CFD ｜ 数值仿真 ｜ v1.11.0 ｜ 2026-12-13
 
 ## 方法
 
@@ -169,6 +169,23 @@
 - 11 项新单测 → **182 项**；`results/v110_boxlength.json`，图 `v110_boxlength.png`；
 - 关键口径限定：周期盒只给 λ_z=Lz/m，"可表示 λ_A=4D"与"长窗实际选中的模式"是两回事——4D 可表示 m=1/λ=4D 但长窗选中 m=2/λ=2D，判据只做定性归因、不给精度的盒长修正系数。
 
+## v1.11 结果摘要（单点留白的窗集合复核，2026-12-13）
+
+v1.10 的 8D `Cl_rms=0.4494` 只有**一个** 40–50T 窗。本轮把单窗换成窗集合：同一条
+90T 长跑切 9 个 10T 窗（记录窗 5 个），先量窗间噪声再判跨盒长差异。判据跑前登记：
+`gap ≤ max(CV_8D, CV_6D)` → `single_window_unresolved`。
+
+| 实验 | 结论 |
+|---|---|
+| **E39 窗集合** | 8D：Cl_rms **0.5216±0.0427**（CV **8.2%**，极差 19.7%）；6D：**0.5507±0.0193**（CV **3.5%**）。gap **5.28%** vs noise **8.19%**（比值 0.64，t=1.39）⇒ **`single_window_unresolved`**。 |
+| **E39 反读** | v1.10 的"纯盒长差 20.71%"里 **18.6 个百分点是 8D 自己的窗间极差**（(0.5521−0.4494)/0.5507）——那一次 40–50T 窗恰是全集合最低点。**撤回**"6D→8D 盒长让 Cl_rms 塌 20–25%"与"A 带能量占比明显下降"两句；末三窗（60–90T）Cl_rms 只差 **−0.41%**、Cd +0.10%、St +0.37%。 |
+| **E39 哪些量能当判据** | Cd（CV 0.9%/0.4%）、St（1.1%/0.5%）单窗即可；Cl_rms（8.2%/3.5%）须给集合；uz_rel（32%/14%）与 A 带占比（**81.5%**/25.8%）**不是单窗观测量**。8D 的 A 带占比在 5 个窗里是 0.257/0.370/0.075/0.094/0.051，同档差 5 倍。 |
+
+- 首窗硬核对：两档第 1 个记录窗与 v1.10 单窗**逐位相同**（相对差 0.0）；墙钟 8D 137.1 min、6D 97.0 min。
+- 11 项新单测 → **201 项**（v1.12 就绪后 218 项）；`results/v111_boxrecheck.json`，图 `v111_boxrecheck.png`。
+- 方法学结论：**非定常流动的单窗读数是"一个样本"不是"观测量"**——任何"某配置让力幅变 X%"的结论，先报窗间 CV，X 不超过 CV 就不该写成效应。
+- 边界：4D 仍是单窗（无 4D 窗集合）；只做 Re=250；90T 未定常（6D 的 m_peak 在 2/2/2/2/1 间跳，λ_c 1.61→2.35），集合均值≠渐近值。
+
 ## 运行
 
 ```bash
@@ -203,6 +220,11 @@ NUMBA_NUM_THREADS=8 python scripts/19_v110_boxlength.py --cases 128
                                                      # v1.10 8D 长窗（nz=128，勿抢核，约 1.5-2h）
 python scripts/19_v110_boxlength.py --resummarize    # 不重跑，从缓存汇总+出图
 python scripts/19_v110_boxlength.py --smoke          # v1.10 自检（0.3T）
+NUMBA_NUM_THREADS=8 python scripts/20_v111_boxrecheck.py
+                                                     # v1.11 两档 90T 九窗（8D 137 min + 6D 97 min）
+python scripts/20_v111_boxrecheck.py --resummarize   # 只从缓存重汇总+出图
+python scripts/20_v111_boxrecheck.py --smoke        # v1.11 自检（0.6T）
+python scripts/21_v112_wall.py                       # v1.12 无滑移壁档 70T（自由滑移复用 v1.11 6D）
 ```
 
 参考实现（参数对照基准）：Philip Mocz (2020) `latticeboltzmann-python`（Princeton 教学版）。
@@ -230,13 +252,17 @@ scripts/16             v1.8 超长窗(Re=350/400 各 100T × 10 个 10T 窗；�
 scripts/17             v1.8 低 τ 校准(τ=0.505-0.8 八档剪切波反测 ν；换算有效 Re 误差预算)
 scripts/18             v1.9 强迫/边界消融(Re=400 100T；trip 幅度/随机种子/零扰动/无滑移壁)
 scripts/19             v1.10 盒长实验(Re=250；Lz=4D/6D/8D 同 40T+10T；跨盒长可比读数+4D长窗峰移反读)
+scripts/20             v1.11 窗集合复核(Re=250；8D/6D 各 90T 切 9 个 10T 窗；噪声感知判据+单点归属)
+scripts/21             v1.12 上下壁条件消融(Re=250 Lz=6D；自由滑移 vs 无滑移；δ*/β_eff+gap/SE 判据)
 tests/                 格子恒等式/求解器/边界/测力/St/Bouzidi/海绵/MRT/谱/并行调度
                        + v1.3 应力/LES/链接守恒/尾流/汇总口径 + v1.4 三维 17 项
                        + v1.5 展向谱 9 项 + v1.6 相关/模式带/饱和律 13 项
                        + v1.7 窗切分/峰值/漂移/趋势 16 项
                        + v1.8 尾窗/判据/交叉核对 12 项 + 低 τ 步数/误差换算 4 项
                        + v1.9 种子/幅值/增长率/消融判据 14 项
-                       + v1.10 盒长分离/跨盒长可比/判据/4D反读 11 项（182 项）
+                       + v1.10 盒长分离/跨盒长可比/判据/4D反读 11 项
+                       + v1.11 窗集合/噪声判据/首窗硬核对/内存闸门 19 项
+                       + v1.12 剖面积分/阻塞抬升/gap-SE 判据/窗边界核对 17 项（218 项）
 reports/               基准评测报告-N5.md / 工作记录-N5.md
 results/               baseline_metrics*.json + series_*.npz + v12_*.json / v12_cache/
                        + v13_*.json / v13_summary_tables.md / v13_cache/
@@ -246,9 +272,10 @@ results/               baseline_metrics*.json + series_*.npz + v12_*.json / v12_
                        + v18_longrun.json / v18_longrun_rows.csv / v18_cache/
                        + v19_forcing.json / v19_forcing_rows.csv / v19_cache/
                        + v110_boxlength.json / v110_cache/
+                       + v111_boxrecheck.json / v111_cache/ + v112_wall.json / v112_cache/
 figures/               涡量场/力时程/升力谱 + v12_*.png + v13_*.png + v14_*.png
                        + v15_*.png + v16_*.png + v17_*.png + v18_*.png
-                       + v19_*.png + v110_*.png + GIF
+                       + v19_*.png + v110_*.png + v111_*.png + v112_*.png + GIF
 ```
 
 ## 未做项（如实标注）
@@ -282,3 +309,7 @@ figures/               涡量场/力时程/升力谱 + v12_*.png + v13_*.png + v
   且 trip 只在 t=0 注入，不能外推到"存在持续外部强迫"的情形（报告 §24）。
 - **展向强迫 / 波浪入口**：需先改海绵协议——目标态海绵会把入口扰动完全吸收（v1.3 E15）。
 - 振荡圆柱（受迫/VIV）、串列/并列双圆柱干涉未做。
+- ~~8D 的 Cl_rms 塌陷是否只是 40T 瞬态~~ → **v1.11 已判**（E39）：窗集合给
+  0.5216±0.0427（CV 8.2%），v1.10 报的 20.7% 纯盒长差里 18.6pp 来自 8D 自身窗间
+  极差 ⇒ 判 `single_window_unresolved`，**盒长效应被收回噪声带内**（报告 §26）。
+  **仍未做**：4D 的 90T 窗集合（v1.10 只记录 10T），"4D↔8D"仍只能对 8D 一侧校正。
