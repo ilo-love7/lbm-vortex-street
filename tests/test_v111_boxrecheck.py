@@ -255,3 +255,52 @@ def test_reference_constants_match_v110_json():
         assert m.V110_REF[nz]["cd_mean"] == pytest.approx(ref["cd"], rel=1e-12)
         assert m.V110_REF[nz]["st"] == pytest.approx(ref["st"], rel=1e-12)
     assert m.V110_4D_CL == pytest.approx(d["points"]["64"]["cl_rms"], rel=1e-12)
+
+
+# ---------------------------------------------------------------- v1.13 三档配对
+def test_pair_gap_matches_preregistered_rule(v111):
+    """gap/CV 判据：>2 separated、≤1 unresolved、其间 marginal；t 不参与判据。"""
+    a = {"n": 5, "mean": 0.5216, "sd": 0.0427, "cv_pct": 8.2}
+    b = {"n": 5, "mean": 0.5507, "sd": 0.0193, "cv_pct": 3.5}
+    p = v111.pair_gap(a, b)
+    assert p["ok"] is True
+    assert p["gap_pct"] == pytest.approx(100 * (0.5507 - 0.5216) / 0.5507)
+    assert p["noise_pct"] == pytest.approx(8.2)
+    assert p["gap_over_noise"] < 1.0 and p["label"] == "unresolved"
+    assert p["t"] == pytest.approx((0.5507 - 0.5216) /
+                                   (0.0427 ** 2 / 5 + 0.0193 ** 2 / 5) ** 0.5)
+
+
+def test_pair_gap_separated_and_marginal(v111):
+    big = {"n": 5, "mean": 0.60, "sd": 0.005, "cv_pct": 0.8}
+    small = {"n": 5, "mean": 0.50, "sd": 0.005, "cv_pct": 1.0}
+    assert v111.pair_gap(big, small)["label"] == "separated"
+    # gap 2.7% vs noise 1.85% ⇒ 比值 1.47，落在 (1,2) 的 marginal 带
+    mid = {"n": 5, "mean": 0.5836, "sd": 0.0108, "cv_pct": 1.85}
+    assert v111.pair_gap(big, mid)["label"] == "marginal"
+
+
+def test_pair_gap_refuses_missing_or_no_noise(v111):
+    assert v111.pair_gap({"n": 0}, {"n": 5, "mean": 1.0, "sd": 0.1,
+                                   "cv_pct": 10.0})["ok"] is False
+    assert v111.pair_gap({"n": 5, "mean": 1.0, "sd": 0.1, "cv_pct": None},
+                         {"n": 5, "mean": 1.1, "sd": 0.1, "cv_pct": None})["ok"] is False
+
+
+def test_pairwise_pairs_only_when_both_present(v111):
+    ens = {"4D": {"cl_rms": {"n": 5, "mean": 0.54, "sd": 0.02, "cv_pct": 3.7}},
+           "8D": {"cl_rms": {"n": 5, "mean": 0.52, "sd": 0.04, "cv_pct": 8.2}}}
+    out = v111.pairwise_pairs(ens)
+    assert list(out) == ["4D<->8D"]
+    assert out["4D<->8D"]["ok"] is True
+    assert "6D<->8D" not in out
+
+
+def test_v110_reference_has_four_d(v111):
+    """4D 首窗硬核对基准必须与 v1.10 JSON 一致（v1.13 补 4D 窗集合的前提）。"""
+    import json
+    d = json.loads((v111.RESULTS / "v110_boxlength.json").read_text(encoding="utf-8"))
+    ref = d["points"]["64"]
+    assert v111.V110_REF[64]["cl_rms"] == pytest.approx(ref["cl_rms"])
+    assert v111.V110_REF[64]["cd_mean"] == pytest.approx(ref["cd"])
+    assert v111.NZ_LABEL[64] == "4D"

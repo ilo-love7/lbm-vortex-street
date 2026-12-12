@@ -58,20 +58,22 @@ CACHE = RESULTS / "v111_cache"
 
 RE = 250.0
 D = v17.GEO["d"]                       # 16.0
-NZ_6D, NZ_8D = 96, 128
-NZ_LABEL = {96: "6D", 128: "8D"}
+NZ_4D, NZ_6D, NZ_8D = 64, 96, 128
+NZ_LABEL = {64: "4D", 96: "6D", 128: "8D"}
 T_TRANS, T_REC = 40.0, 50.0            # 9 个 10T 窗
 FIRST_REC_INDEX = int(T_TRANS // v17.WINDOW_T)   # = 4，第一个记录窗
 N_LATE = 3                             # 末 3 窗（70–100T 口径的短版）
 
 # v1.10 单窗读数（作为硬核对基准与"单点是否代表集合"的参照）
 V110_REF = {
+    64: {"cl_rms": 0.5425130805446855, "cd_mean": 1.5857749073069989,
+         "st": 0.22322503647751507},
     96: {"cl_rms": 0.5609841561478397, "cd_mean": 1.5931172429273646,
          "st": 0.22504753830718502},
     128: {"cl_rms": 0.4494331835105078, "cd_mean": 1.5586494364233605,
           "st": 0.2220393758287141},
 }
-V110_4D_CL = 0.5425130805446855        # 4D 只有单窗，不参与窗集合
+V110_4D_CL = 0.5425130805446855        # v1.10 的 4D 单窗（v1.13 起有窗集合）
 CROSSCHECK_ATOL = 1e-9                 # 相对差；同协议应到 1e-12 量级
 
 
@@ -213,6 +215,42 @@ def noise_aware_verdict(arm8: dict, arm6: dict) -> dict:
                            "holds": "gap >= 2*noise and mean_8D < mean_6D"}}
 
 
+def pair_gap(ea: dict, eb: dict) -> dict:
+    """两档窗集合的配对差（v1.13）：绝对差、相对差、合并标准误、t、噪声比。
+
+    `label` 沿用 v1.11 预登记口径（gap/CV：>2 separated、≤1 unresolved、其间
+    marginal），**不因结果改阈值**；`t` 只作独立复核，不参与判据。
+    """
+    if not ea.get("n") or not eb.get("n"):
+        return {"ok": False, "why": "缺档"}
+    gap = abs(ea["mean"] - eb["mean"])
+    se = float("nan")
+    if np.isfinite(ea.get("sd", float("nan"))) and np.isfinite(eb.get("sd", float("nan"))):
+        se = float(np.sqrt(ea["sd"] ** 2 / ea["n"] + eb["sd"] ** 2 / eb["n"]))
+    noise = max(v for v in (ea.get("cv_pct"), eb.get("cv_pct"),
+                            float("-inf")) if v is not None)
+    if not np.isfinite(noise) or noise <= 0:
+        return {"ok": False, "why": "无噪声标尺"}
+    rel = 100.0 * gap / abs(eb["mean"])
+    ratio = rel / noise
+    return {"ok": True, "mean_a": ea["mean"], "mean_b": eb["mean"], "gap": gap,
+            "gap_pct": rel, "se": se,
+            "t": (gap / se if np.isfinite(se) and se > 0 else float("nan")),
+            "noise_pct": noise, "gap_over_noise": ratio,
+            "label": ("unresolved" if ratio <= 1.0 else
+                      "separated" if ratio >= 2.0 else "marginal")}
+
+
+def pairwise_pairs(ens: dict) -> dict:
+    """三档两两配对（只有同时存在才给）。4D↔8D 是 v1.10 的"纯盒长对"。"""
+    order = [("4D", "6D"), ("4D", "8D"), ("6D", "8D")]
+    out = {}
+    for a, b in order:
+        if a in ens and b in ens and "cl_rms" in ens[a] and "cl_rms" in ens[b]:
+            out[f"{a}<->{b}"] = pair_gap(ens[a]["cl_rms"], ens[b]["cl_rms"])
+    return out
+
+
 def late_stats(row: dict, n_late: int = N_LATE) -> dict:
     """末 N 窗的力/谱读数（与 v1.9 的 late 口径对齐，但窗更短）。"""
     ws = record_windows(row)[-n_late:]
@@ -230,7 +268,7 @@ def late_stats(row: dict, n_late: int = N_LATE) -> dict:
 
 def summarize() -> dict:
     arms = {}
-    for nz in (NZ_8D, NZ_6D):
+    for nz in (NZ_8D, NZ_6D, NZ_4D):
         r = _load(cache_path(nz))
         if r is None:
             print(f"[skip] missing {cache_path(nz).name}", flush=True)
@@ -256,11 +294,11 @@ def summarize() -> dict:
 
     summary = {
         "protocol": {"re": RE, "geo": v17.GEO, "ny": v17.NY20,
-                     "nz_list": [NZ_6D, NZ_8D],
+                     "nz_list": [NZ_4D, NZ_6D, NZ_8D],
                      "t_trans": T_TRANS, "t_rec": T_REC,
                      "window_t": v17.WINDOW_T,
                      "first_rec_index": FIRST_REC_INDEX,
-                     "note": "两档各 9 窗；v1.10 单窗作为首窗硬核对"},
+                     "note": "各档 90T/9 窗；v1.10 单窗作为首窗硬核对"},
         "ensembles": {NZ_LABEL[nz]: {
             k: ensemble_stats(record_windows(r), k)
             for k in ("cl_rms", "cd_mean", "st", "uz_rel_mean",
@@ -272,11 +310,13 @@ def summarize() -> dict:
         "verdict": verdict,
         "wall_min": {NZ_LABEL[nz]: r.get("wall_min") for nz, r in arms.items()},
     }
+    # v1.13：三档两两配对（4D↔8D 是 v1.10 的"纯盒长对"）
+    summary["pairs"] = pairwise_pairs(summary["ensembles"])
     out = RESULTS / "v111_boxrecheck.json"
     out.write_text(json.dumps(summary, ensure_ascii=False, indent=1,
                               default=v17._q), encoding="utf-8")
     print(f"summary -> {out.relative_to(ROOT)}", flush=True)
-    for nz in (NZ_8D, NZ_6D):
+    for nz in (NZ_4D, NZ_6D, NZ_8D):
         if nz not in arms:
             continue
         e = summary["ensembles"][NZ_LABEL[nz]]["cl_rms"]
@@ -287,6 +327,14 @@ def summarize() -> dict:
     print("verdict:", json.dumps({k: verdict[k] for k in verdict
                                   if k not in ("e8", "e6")},
                                  ensure_ascii=False), flush=True)
+    for name, pr in summary["pairs"].items():
+        if not pr.get("ok"):
+            print(f"  pair {name}: {pr.get('why')}", flush=True)
+            continue
+        print(f"  pair {name}: {pr['mean_a']:.4f} vs {pr['mean_b']:.4f} "
+              f"gap={pr['gap_pct']:.2f}% noise={pr['noise_pct']:.2f}% "
+              f"ratio={pr['gap_over_noise']:.2f} t={pr['t']:.2f} -> {pr['label']}",
+              flush=True)
     make_figure(summary)
     return summary
 
@@ -340,7 +388,7 @@ def need_commit_mb(nz: int) -> float:
     import os
     if os.environ.get("LBM_MMAP_DIR", ""):
         return 400.0
-    return 1500.0 if nz >= 128 else 1100.0
+    return 1500.0 if nz >= 128 else (1100.0 if nz >= 96 else 900.0)
 
 
 def run_arm(nz: int) -> dict:
@@ -384,7 +432,7 @@ def smoke() -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--smoke", action="store_true")
-    ap.add_argument("--cases", default="", help="只跑这些 nz，如 128")
+    ap.add_argument("--cases", default="", help="只跑这些 nz，如 128 / 64")
     ap.add_argument("--resummarize", action="store_true")
     args = ap.parse_args()
     if args.smoke:
@@ -393,7 +441,7 @@ def main() -> None:
 
     if not args.resummarize:
         todo = ([int(x) for x in args.cases.split(",") if x.strip()]
-                if args.cases else [NZ_8D, NZ_6D])
+                if args.cases else [NZ_8D, NZ_6D, NZ_4D])
         for nz in todo:
             assert nz in NZ_LABEL, f"不支持 nz={nz}"
             if _load(cache_path(nz)) is not None:
