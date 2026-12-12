@@ -138,6 +138,19 @@ def boundary_layer(prof, u_core: float, y_half: int | None = None) -> dict:
             "shape_H": float(dstar / th) if th > 0 else float("nan")}
 
 
+def delta_star_from_core(u_core_over_uin: float, height: float) -> float:
+    """由核心加速比反推单侧位移厚度（质量守恒口径）。
+
+    v1.12 实测：前站剖面的**最大值在 y≈7**（近壁加速绕过上游滞止区），中心线
+    反而低 11%；此时 `∫(1−u/u_core)dy` 会把"中心线减速"一并算作壁面位移，给出
+    δ*=4.9 lu，而由 u_core/u_in=1.069 反推只有 2.3 lu。两个口径都报，不用一个
+    冒充另一个：前者是"相对峰值的剖面亏缺"，后者是"质量守恒允许的位移"。
+    """
+    if not np.isfinite(u_core_over_uin) or u_core_over_uin <= 0:
+        return float("nan")
+    return 0.5 * float(height) * (1.0 - 1.0 / float(u_core_over_uin))
+
+
 def blockage_boost(delta_star: float, height: float) -> float:
     """位移厚度把几何阻塞比抬多少：上下壁各吐一层，β_eff = β + 2δ*/H。"""
     if not np.isfinite(delta_star) or height <= 0:
@@ -256,6 +269,8 @@ def run_arm(arm: str) -> dict:
     bl_pre = boundary_layer(pre_m, u_core, y_half=NY // 2)
     bl_post = boundary_layer(post_m, u_core, y_half=NY // 2)
     beta = D / NY
+    ratio = u_core / 0.1
+    ds_flux = delta_star_from_core(ratio, NY)
     row["wall"] = {
         "x_pre": list(X_PRE), "x_post": list(X_POST),
         "n_samples": int(m.sum()),
@@ -264,7 +279,11 @@ def run_arm(arm: str) -> dict:
         "profile_post": [float(v) for v in post_m],
         "bl_pre": bl_pre, "bl_post": bl_post,
         "beta_geom": beta,
-        "beta_eff": beta + blockage_boost(bl_pre["delta_star"], NY),
+        "delta_star_flux": ds_flux,
+        # 两个口径都留：剖面积分（相对峰值）与质量守恒反推。判读只能用括号，
+        # 不能挑一个当"真值"——它们差 2 倍，正说明前站剖面被圆柱上游影响污染。
+        "beta_eff_profile": beta + blockage_boost(bl_pre["delta_star"], NY),
+        "beta_eff_flux": beta + blockage_boost(ds_flux, NY),
         "h_eff": float(NY),
         "note": "壁面在 y=0.5/79.5（半格），自由滑移对称面在 y=0/79；H 同为 79 lu，"
                 "但贴壁圆柱距离差 0.5 lu（0.6%），非零",
@@ -324,7 +343,9 @@ def check_window_bounds(row: dict, first: int = FIRST_REC_INDEX,
     want = [(float(first + i) * v17.WINDOW_T, float(first + i + 1) * v17.WINDOW_T)
             for i in range(n)]
     got = [(w.get("t_start"), w.get("t_end")) for w in matched_windows(row, n, first)]
-    ok = len(got) == n and all(abs(a - b) < 1e-9 and abs(c - d) < 1e-9
+    # 步数取整让 40.0 落成 39.99954：容差取 1e-2 T（≈8 步），只抓错位、不抓取整。
+    tol = 1e-2
+    ok = len(got) == n and all(abs(a - b) <= tol and abs(c - d) <= tol
                                for (a, c), (b, d) in zip(got, want))
     return {"ok": ok, "expected": want, "got": got,
             "why": "" if ok else "窗边界与 40–70T 协议不符，读数不可比"}
@@ -357,10 +378,22 @@ def summarize() -> dict:
                  "noslip": {"stats": ns, "wall": wn, "three_d": d3_no}},
         "verdict": verdict, "crosscheck": chk,
         "blockage": {
-            "beta_geom": wn.get("beta_geom"),
-            "delta_star_pre": wn.get("bl_pre", {}).get("delta_star"),
-            "beta_eff": wn.get("beta_eff"),
+            "beta_geom": wn.get("beta_geom", D / NY),
+            "delta_star_profile": wn.get("bl_pre", {}).get("delta_star"),
+            # 派生量在汇总时**重算**，不依赖缓存字段——旧缓存没有这两个键，
+            # 靠缓存会拿到 None（v1.12 首轮 --resummarize 就这么崩过一次）。
+            "delta_star_flux": delta_star_from_core(
+                wn.get("u_core_over_uin", float("nan")), NY),
+            "beta_eff_profile": wn.get(
+                "beta_eff_profile",
+                (D / NY) + blockage_boost(
+                    wn.get("bl_pre", {}).get("delta_star", float("nan")), NY)),
+            "beta_eff_flux": (D / NY) + blockage_boost(
+                delta_star_from_core(
+                    wn.get("u_core_over_uin", float("nan")), NY), NY),
             "u_core_over_uin": wn.get("u_core_over_uin"),
+            "note": "两口径差 2 倍：前站剖面最大值在 y≈7（上游滞止区让中心线掉 11%），"
+                    "剖面积分的 δ* 含这部分；质量守恒反推的 δ* 才是可比的阻塞增量。",
         },
         "label": verdict["label"],
     }
@@ -385,8 +418,10 @@ def print_table(s: dict) -> None:
               f"{100 * v['gap_rel']:>8.2f}%{v['over_noise']:>8.2f}  {v['label']}",
               flush=True)
     b = s["blockage"]
-    print(f"\nδ*(前站)={b['delta_star_pre']:.2f} lu  β_geom={b['beta_geom']:.4f} "
-          f"→ β_eff={b['beta_eff']:.4f}  u_core/u_in={b['u_core_over_uin']:.3f}",
+    print(f"\nδ*(剖面积分)={b['delta_star_profile']:.2f} lu / δ*(质量守恒)="
+          f"{b['delta_star_flux']:.2f} lu  β_geom={b['beta_geom']:.4f} → "
+          f"β_eff={b['beta_eff_profile']:.4f}（剖面口径）/"
+          f"{b['beta_eff_flux']:.4f}（通量口径）  u_core/u_in={b['u_core_over_uin']:.3f}",
           flush=True)
     print(f"三维自检：free uz_rel={s['arms']['free']['three_d']['uz_rel_max']:.3e} "
           f"noslip uz_rel={s['arms']['noslip']['three_d']['uz_rel_max']:.3e}",

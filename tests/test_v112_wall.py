@@ -188,3 +188,24 @@ def test_check_window_bounds_flags_shifted_protocol(v112):
                            {"index": 6, "t_start": 50.0, "t_end": 60.0}]}
     bad = v112.check_window_bounds(shifted)
     assert bad["ok"] is False and bad["why"]
+
+
+def test_delta_star_from_core_mass_conservation(v112):
+    """由核心加速比反推位移厚度：u_core/u_in=1.069 ⇒ 2δ*/H=0.0576。"""
+    ds = v112.delta_star_from_core(1.0687890321, 80.0)
+    assert ds == pytest.approx(0.5 * 80.0 * (1 - 1 / 1.0687890321))
+    assert v112.delta_star_from_core(1.0, 80.0) == pytest.approx(0.0)
+    assert np.isnan(v112.delta_star_from_core(float("nan"), 80.0))
+    assert np.isnan(v112.delta_star_from_core(0.0, 80.0))
+
+
+def test_window_bounds_tolerance_accepts_step_rounding(v112):
+    """步数取整让 40.0 落成 39.9995——容差必须放过它，但仍抓错位。"""
+    row = {"windows": [{"index": 4, "t_start": 39.99954, "t_end": 49.99943},
+                       {"index": 5, "t_start": 49.99943, "t_end": 59.99932},
+                       {"index": 6, "t_start": 59.99932, "t_end": 69.99921}]}
+    assert v112.check_window_bounds(row)["ok"] is True
+    bad = {"windows": [{"index": 4, "t_start": 30.0, "t_end": 40.0},
+                       {"index": 5, "t_start": 40.0, "t_end": 50.0},
+                       {"index": 6, "t_start": 50.0, "t_end": 60.0}]}
+    assert v112.check_window_bounds(bad)["ok"] is False
