@@ -81,7 +81,9 @@ NZ, NY, D = 96, 80, 16.0
 TAU = 0.5192
 NU = (TAU - 0.5) / 3.0                 # 0.0064
 T_TRANS, T_REC = 40.0, 30.0
-X_STATIONS = tuple(int(x) for x in np.linspace(10, 310, 16))
+# 站点止于 270：出口 sponge 从 nx-32=288 起，再往右的剖面被海绵层改写。
+X_STATIONS = tuple(range(10, 281, 20))          # 10,30,…,270 共 14 站
+X_CYL_LO, X_CYL_HI = 70.0, 90.0                 # 圆柱（cx=80, r=8）附近的段不做动量积分
 X_PRE, X_POST = (30, 60), (150, 200)
 
 
@@ -171,6 +173,23 @@ def momentum_residual(x, theta, dstar, u_core, tau_w, rho: float = 1.0) -> dict:
     rels = np.array([r["rel"] for r in rows], dtype=float)
     rels = rels[np.isfinite(rels)]
     return {"segments": rows,
+            "rel_median": float(np.median(rels)) if rels.size else float("nan"),
+            "rel_max": float(rels.max()) if rels.size else float("nan")}
+
+
+def drop_cylinder_segments(mom: dict, lo: float = X_CYL_LO,
+                           hi: float = X_CYL_HI) -> dict:
+    """剔除圆柱附近的段再做残差统计。
+
+    边界层动量积分要求"壁面平行流 + 无体积力"；圆柱在 x≈80 处给流体加体积力、
+    并让势流急剧加速，那一段的残差没有物理含义。**先剔除再统计**，否则一个坏段
+    就能把中位数以外的最大残差顶到离谱，让人误判整条通道。
+    """
+    segs = [s for s in mom.get("segments", []) if not (lo <= s["x_mid"] <= hi)]
+    rels = np.array([s["rel"] for s in segs], dtype=float)
+    rels = rels[np.isfinite(rels)]
+    return {"segments": segs,
+            "dropped": len(mom.get("segments", [])) - len(segs),
             "rel_median": float(np.median(rels)) if rels.size else float("nan"),
             "rel_max": float(rels.max()) if rels.size else float("nan")}
 
@@ -275,7 +294,8 @@ def summarize() -> dict:
         shape.append(bl["shape_H"])
     tau_st = np.array([float(np.mean(tau_avg[max(0, s - 5):s + 6]))
                        for s in xs], dtype=float)
-    mom = momentum_residual(xs.astype(float), theta, dstar, u_core, tau_st)
+    mom_all = momentum_residual(xs.astype(float), theta, dstar, u_core, tau_st)
+    mom = drop_cylinder_segments(mom_all)
     tot = total_friction(tau_avg, x_grid)
 
     # 与 v1.12 的 Cd 增量对照（不相等，只用来展示量级差）
@@ -309,6 +329,7 @@ def summarize() -> dict:
                              "shape_H": [float(v) for v in shape],
                              "tau": [float(v) for v in tau_st]},
         "momentum": mom,
+        "momentum_all_segments": mom_all,
         "verdict": shear_verdict(mom),
         "friction": tot,
         "cd_link": {"cd_no_slip": cd_no, "cd_free": cd_fr, "delta_cd": d_cd,

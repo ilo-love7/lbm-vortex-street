@@ -147,3 +147,28 @@ def test_total_friction_integrates_both_walls(v116):
     assert abs(tot["one_wall"] - 1e-4 * 319.0) < 1e-12
     assert abs(tot["total"] - 2 * 1e-4 * 319.0) < 1e-12
     assert abs(tot["span_lu"] - 319.0) < 1e-12
+
+
+def test_drop_cylinder_segments_removes_only_cylinder_span(v116):
+    """圆柱段（70–90）必须剔除：那段有体积力与势流急加速，动量积分不成立。"""
+    segs = [{"x_mid": x, "rel": r} for x, r in
+            [(20, 0.05), (40, 0.06), (60, 0.08), (80, 9.0), (100, 0.07),
+             (120, 0.05)]]
+    mom = {"segments": segs, "rel_median": 0.08, "rel_max": 9.0}
+    kept = v116.drop_cylinder_segments(mom)
+    assert kept["dropped"] == 1
+    assert all(not (70 <= s["x_mid"] <= 90) for s in kept["segments"])
+    # 剔除后中位数不再被坏段污染
+    assert kept["rel_median"] < 0.1
+    assert kept["rel_max"] < 0.1
+    # 全被剔掉时不许抛异常，返回 nan（判 insufficient）
+    only = {"segments": [{"x_mid": 80.0, "rel": 1.0}]}
+    got = v116.drop_cylinder_segments(only)
+    assert got["dropped"] == 1 and not (got["rel_median"] == got["rel_median"])
+
+
+def test_station_grid_avoids_outlet_sponge(v116):
+    """站点必须止于 sponge（nx-32=288）之前，否则剖面被海绵层改写。"""
+    assert max(v116.X_STATIONS) < 288
+    assert min(v116.X_STATIONS) > 0
+    assert list(v116.X_STATIONS) == sorted(v116.X_STATIONS)
