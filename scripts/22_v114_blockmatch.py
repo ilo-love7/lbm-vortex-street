@@ -246,6 +246,67 @@ def window_mean(row: dict, key: str, how: str = "mean3") -> tuple:
     return float(sel.mean()), se
 
 
+def settle_verdict(a: dict, b90: dict, c90: dict, key: str = "cl_rms") -> dict:
+    """三档合判"90T 够不够"（v1.15 预登记）：两臂都得慢下来才算等够了。
+
+    单臂 settled 而另一臂还在摆动，不能用"已定常"去描述端点差——那等于
+    把一个仍在动的量与一个停住的量相减，差值本身没有物理含义。
+    """
+    ra = settle_ratio(a, key)
+    rb = settle_ratio(b90, key)
+    rc = settle_ratio(c90, key)
+    labels = {"A": ra["label"], "B90": rb["label"], "C90": rc["label"]}
+    hard = {"not_settling", "insufficient", "flat_start"}
+    if any(l in hard for l in labels.values()):
+        verdict = "not_steady_at_90T"
+    elif all(l == "settled" for l in labels.values()):
+        verdict = "steady_at_90T"
+    else:
+        verdict = "partially_slowing"
+    # 末段幅度 / 首段幅度（不带符号，方向由 same_sign 表达；>100% = 比首段更剧烈）
+    bounce = {nm: float(100.0 * (abs(r["late_delta"]) / abs(r["first_delta"])))
+              if np.isfinite(r["first_delta"]) and r["first_delta"] != 0
+              else float("nan")
+              for nm, r in (("A", ra), ("B90", rb), ("C90", rc))}
+    return {"key": key, "labels": labels, "verdict": verdict,
+            "late_over_first_pct": bounce,
+            "oscillating": [nm for nm, r in (("A", ra), ("B90", rb), ("C90", rc))
+                            if not r.get("same_sign", True)]}
+
+
+def settle_ratio(row: dict, key: str, first: int = FIRST_REC_INDEX) -> dict:
+    """预登记判据（v1.15）：末两窗差值 / 首两窗差值。
+
+    "慢下来"的定义必须在看数之前定死，否则任何趋势都能叫收敛。这里按
+    登记口径：比值 ≤ 1/3 且同号 ⇒ `settled`；同号但比值在 (1/3, 1] ⇒
+    `slowing`；比值 > 1 或符号相反 ⇒ `not_settling`（末段比首段还剧烈，
+    说明是振荡而不是衰减）。少窗时返回 `insufficient`，不许静默当 settled。
+    """
+    ws = [w for w in row.get("windows", []) if w.get("index", -1) >= first]
+    ys = [w.get(key) for w in ws]
+    ys = [float(y) for y in ys if y is not None and np.isfinite(y)]
+    if len(ys) < 4:
+        return {"label": "insufficient", "n": len(ys),
+                "first_delta": float("nan"), "late_delta": float("nan"),
+                "ratio": float("nan")}
+    d_first = ys[1] - ys[0]
+    d_late = ys[-1] - ys[-2]
+    if d_first == 0.0:
+        return {"label": "flat_start", "n": len(ys),
+                "first_delta": 0.0, "late_delta": d_late, "ratio": float("nan")}
+    ratio = abs(d_late) / abs(d_first)
+    same = (d_first > 0) == (d_late > 0)
+    if same and ratio <= 1.0 / 3.0:
+        lab = "settled"
+    elif same and ratio <= 1.0:
+        lab = "slowing"
+    else:
+        lab = "not_settling"
+    return {"label": lab, "n": len(ys), "first_delta": float(d_first),
+            "late_delta": float(d_late), "ratio": float(ratio),
+            "same_sign": bool(same)}
+
+
 def window_trend(row: dict, key: str, first: int = FIRST_REC_INDEX) -> dict:
     """记录窗上的线性趋势（每 10T 的相对变化率）——用来判"是不是遍历态"。
 
@@ -521,6 +582,11 @@ def summarize() -> dict:
             "beta_c90": beta_c90, "ny_c90": ny_c90,
             "trend": {arm: {k: window_trend(row, k) for k in FIT_KEYS}
                       for arm, row in (("A", a), ("B90", b90), ("C90", c90))},
+            # 预登记判据：末两窗比首两窗。振荡（符号相反）不算"未定常"，
+            # 是另一种状态——两者都得报，不能只报一个标签。
+            "settle": {arm: {k: settle_ratio(row, k) for k in FIT_KEYS}
+                       for arm, row in (("A", a), ("B90", b90), ("C90", c90))},
+            "settle_verdict": settle_verdict(a, b90, c90),
             # 90T 档取末 2 窗（80–90T）与全 5 窗两种，看趋势是否还在动结论
             "grid": sensitivity_grid(a, b90, c90, beta_a, beta_c90,
                                      {"flux": beta_b_flux,
@@ -617,6 +683,11 @@ def summarize() -> dict:
     print_table(summary)
     print(f"summary -> {out.relative_to(ROOT)}", flush=True)
     make_figure(summary)
+    if summary.get("late"):
+        c90_ = _load_arm("free62l")
+        b90_ = _load_arm("noslip90")
+        if c90_ is not None and b90_ is not None:
+            make_trend_figure(a, b90_, c90_)
     return summary
 
 
@@ -652,6 +723,12 @@ def print_table(s: dict) -> None:
     if late:
         print(f"\n== v1.15 90T 遍历性复核（C90 β={late['beta_c90']:.5f}）==",
               flush=True)
+        sv = late.get("settle_verdict") or {}
+        if sv:
+            print(f"  预登记判据（末两窗/首两窗）：verdict={sv['verdict']} "
+                  f"labels={sv['labels']}", flush=True)
+            print(f"  末窗反弹/首段变化：{ {k: round(v, 1) for k, v in sv['late_over_first_pct'].items()} } "
+                  f"振荡档={sv['oscillating']}", flush=True)
         for arm, ks in late["trend"].items():
             seg = "  ".join(f"{k} {v['pct_per_10T']:+.2f}%/10T"
                             f"(首末 {v['first_last_pct']:+.1f}%)"
@@ -662,6 +739,49 @@ def print_table(s: dict) -> None:
             print(f"  {k:<10} stable={v['stable']} counts={counts} "
                   f"over_se {v['over_se_min']:.2f}-{v['over_se_max']:.2f}",
                   flush=True)
+
+
+def make_trend_figure(a: dict, b90: dict, c90: dict) -> None:
+    """遍历性面板（v1.15）：三档五窗轨迹 + 末两窗/首两窗判据。
+
+    这一轮的结论全在"末窗回升"上，只看均值看不出来，所以必须画轨迹。
+    末窗用空心点标记，并把 settle 标签写进图内——避免读者以为图在暗示收敛。
+    """
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except Exception:
+        return
+    arms = (("A  free ny=80", a, "#2980b9"), ("B90 noslip", b90, "#c0392b"),
+            ("C90 free ny=61", c90, "#8e44ad"))
+    keys = (("cl_rms", "Cl_rms"), ("cd_mean", "Cd"), ("st", "St"))
+    fig, axes = plt.subplots(1, 3, figsize=(11.4, 3.3), constrained_layout=True)
+    for ax, (key, title) in zip(axes, keys):
+        for lab, row, col in arms:
+            ws = [w for w in row.get("windows", []) if w.get("index", -1) >= FIRST_REC_INDEX]
+            xs = [0.5 * (w["t_start"] + w["t_end"]) for w in ws]
+            ys = [w.get(key) for w in ws]
+            ax.plot(xs, ys, "o-", ms=3.4, lw=1.2, color=col, label=lab)
+            ax.plot([xs[-1]], [ys[-1]], "o", ms=6.5, mfc="none", mec=col, mew=1.4)
+            sr = settle_ratio(row, key)
+            ax.annotate(f"{sr['label'].replace('_', ' ')}",
+                        xy=(xs[-1], ys[-1]), xytext=(3, 4),
+                        textcoords="offset points", fontsize=6, color=col)
+        ax.set_title(f"{title}  late2/first2", fontsize=8.5)
+        ax.set_xlabel("t / T", fontsize=7.5)
+        ax.tick_params(labelsize=7)
+        ax.grid(alpha=0.25, lw=0.5)
+        ax.margins(x=0.13)
+        if key == "cl_rms":
+            ax.legend(fontsize=6.5, loc="best")
+    fig.suptitle("v1.15 window-length recheck: 40-90T, hollow=last window, "
+                 "label=late2/first2 ratio (all not_settling)", fontsize=9)
+    FIGURES.mkdir(parents=True, exist_ok=True)
+    out = FIGURES / "v115_settle.png"
+    fig.savefig(out, dpi=160)
+    plt.close(fig)
+    print(f"trend figure -> {out}", flush=True)
 
 
 def make_figure(s: dict) -> None:

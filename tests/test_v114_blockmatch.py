@@ -251,3 +251,56 @@ def test_window_trend_degenerate(v114):
 def test_pick_windows_late2(v114):
     row = {"windows": [{"index": i} for i in range(7)]}
     assert [w["index"] for w in v114.pick_windows(row, "late2")] == [5, 6]
+
+
+def test_settle_ratio_three_labels(v114):
+    """预登记判据（v1.15）：末两窗 / 首两窗，≤1/3 同号才算 settled。"""
+    def row(vals):
+        return {"windows": [{"index": 4 + i, "k": v} for i, v in enumerate(vals)]}
+    # 1.00 → 1.30（首段 +0.30），末段 1.38 → 1.40（+0.02）⇒ 比值 0.067 → settled
+    r = v114.settle_ratio(row([1.00, 1.30, 1.36, 1.38, 1.40]), "k")
+    assert r["label"] == "settled" and r["ratio"] < 1 / 3 and r["same_sign"]
+    # 首段 +0.30，末段 +0.20 ⇒ 0.67 → slowing
+    r = v114.settle_ratio(row([1.00, 1.30, 1.50, 1.60, 1.80]), "k")
+    assert r["label"] == "slowing" and 1 / 3 < r["ratio"] <= 1.0
+    # 末段比首段还剧烈 ⇒ not_settling
+    r = v114.settle_ratio(row([1.00, 1.10, 1.20, 1.30, 1.60]), "k")
+    assert r["label"] == "not_settling" and r["ratio"] > 1.0
+
+
+def test_settle_ratio_sign_flip_is_not_settling(v114):
+    """符号相反 = 振荡，不是"未定常"，但也绝不能判 settled（v1.15 的 C90 就是这种）。"""
+    row = {"windows": [{"index": 4 + i, "k": v}
+                       for i, v in enumerate([0.8075, 0.6677, 0.6263, 0.5872, 0.6887])]}
+    r = v114.settle_ratio(row, "k")
+    assert r["label"] == "not_settling" and r["same_sign"] is False
+    assert r["first_delta"] < 0 < r["late_delta"]
+
+
+def test_settle_ratio_degenerate_needs_four_windows(v114):
+    """<4 窗判 insufficient、首段差为 0 判 flat_start——都不许静默成 settled。"""
+    three = {"windows": [{"index": 4 + i, "k": v} for i, v in enumerate([1.0, 1.1, 1.2])]}
+    assert v114.settle_ratio(three, "k")["label"] == "insufficient"
+    flat = {"windows": [{"index": 4 + i, "k": v}
+                        for i, v in enumerate([1.0, 1.0, 1.1, 1.2])]}
+    assert v114.settle_ratio(flat, "k")["label"] == "flat_start"
+
+
+def test_settle_verdict_requires_both_arms(v114):
+    """两臂都得慢下来才算等够了：单臂 settled 不能用来描述"端点差已定常"。"""
+    def row(vals):
+        return {"windows": [{"index": 4 + i, "k": v} for i, v in enumerate(vals)]}
+    settled = row([1.00, 1.30, 1.36, 1.38, 1.40])
+    wild = row([1.00, 0.60, 0.55, 0.50, 0.70])
+    v = v114.settle_verdict(settled, settled, settled, key="k")
+    assert v["verdict"] == "steady_at_90T" and not v["oscillating"]
+    v = v114.settle_verdict(settled, wild, settled, key="k")
+    assert v["verdict"] == "not_steady_at_90T"
+    assert v["oscillating"] == ["B90"]
+    # slowing 不算 hard，但也不是 settled ⇒ partially_slowing
+    slow = row([1.00, 1.30, 1.50, 1.60, 1.80])
+    v = v114.settle_verdict(slow, slow, slow, key="k")
+    assert v["verdict"] == "partially_slowing"
+    # key 写错时不许把"读不到数"当成 settled
+    assert v114.settle_verdict(settled, settled, settled, key="nope")["verdict"] \
+        == "not_steady_at_90T"
