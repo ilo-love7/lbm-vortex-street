@@ -98,6 +98,7 @@ NY_A = 80                             # A / A' / B 的高度
 T_TRANS = 40.0
 T_REC_A = 30.0                        # A、C 的记录段（3 个 10T 窗）
 T_REC_AP = 10.0                       # A' 只为探针，1 个窗
+T_REC_L = 50.0                        # v1.15 遍历性复核：40T+50T（40–90T 五窗）
 FIRST_REC_INDEX = int(T_TRANS // v17.WINDOW_T)   # = 4
 N_WIN = 3
 FIT_KEYS = ("cl_rms", "cd_mean", "st")
@@ -113,6 +114,11 @@ ARMS = {
                "label": "自由滑移 β 拉高"},
     "free80p": {"ny": NY_A, "top_bottom": "free_slip", "t_rec": T_REC_AP,
                 "label": "自由滑移 ny=80 探针档"},
+    # v1.15：v1.14 的两个非遍历档拉到 90T（A 的 6D 90T 缓存本来就有 5 窗）
+    "free62l": {"ny": None, "top_bottom": "free_slip", "t_rec": T_REC_L,
+                "label": "自由滑移 β 拉高 90T"},
+    "noslip90": {"ny": NY_A, "top_bottom": "no_slip", "t_rec": T_REC_L,
+                 "label": "无滑移 90T"},
 }
 
 
@@ -215,6 +221,8 @@ def pick_windows(row: dict, how: str, n: int = N_WIN,
         return ws[-1:]
     if how == "first":
         return ws[:1]
+    if how == "late2":
+        return ws[-2:]
     raise ValueError(f"未知取窗方式 {how}")
 
 
@@ -238,8 +246,34 @@ def window_mean(row: dict, key: str, how: str = "mean3") -> tuple:
     return float(sel.mean()), se
 
 
+def window_trend(row: dict, key: str, first: int = FIRST_REC_INDEX) -> dict:
+    """记录窗上的线性趋势（每 10T 的相对变化率）——用来判"是不是遍历态"。
+
+    v1.14 的 C 档 20T 内 Cl −22%、B 档 +8%，都是单调漂移；只报均值会把趋势
+    藏起来。这里给出斜率、首末窗比与拟合残差，供判"该等多久"。
+    """
+    ws = [w for w in row.get("windows", []) if w.get("index", -1) >= first]
+    xs = np.array([0.5 * (w["t_start"] + w["t_end"]) for w in ws], dtype=float)
+    ys = np.array([w.get(key, np.nan) for w in ws], dtype=float)
+    m = np.isfinite(xs) & np.isfinite(ys)
+    xs, ys = xs[m], ys[m]
+    if xs.size < 2:
+        return {"n": int(xs.size), "pct_per_10T": float("nan"),
+                "first": float(ys[0]) if xs.size else float("nan"),
+                "last": float(ys[-1]) if xs.size else float("nan"),
+                "first_last_pct": float("nan"), "span_T": 0.0}
+    slope, intercept = np.polyfit(xs, ys, 1)
+    mean = float(ys.mean())
+    per10 = 1000.0 * slope / mean if mean != 0 else float("nan")
+    return {"n": int(xs.size), "pct_per_10T": float(per10),
+            "first": float(ys[0]), "last": float(ys[-1]),
+            "first_last_pct": float(100.0 * (ys[-1] / ys[0] - 1.0)),
+            "span_T": float(xs[-1] - xs[0])}
+
+
 def sensitivity_grid(a: dict, b: dict, c: dict, beta_a: float, beta_c: float,
-                     betas: dict, keys=FIT_KEYS) -> dict:
+                     betas: dict, keys=FIT_KEYS,
+                     hows=("mean3", "last", "first")) -> dict:
     """3 个 β 口径 × 3 种取窗 = 9 组，逐量给出解释比与残差标签。
 
     目的不是挑一组好看的数，而是标出"哪些判读在所有 9 组里都不变"。
@@ -248,7 +282,7 @@ def sensitivity_grid(a: dict, b: dict, c: dict, beta_a: float, beta_c: float,
     for k in keys:
         grid = {}
         for cname, beta_b in betas.items():
-            for how in ("mean3", "last", "first"):
+            for how in hows:
                 ya, sa_ = window_mean(a, k, how)
                 yc, sc_ = window_mean(c, k, how)
                 yb, sb_ = window_mean(b, k, how)
@@ -477,6 +511,24 @@ def summarize() -> dict:
     r_free_c = float(c.get("wall", {}).get("u_core_over_uin"))
     sc_match = selfconsistent_beta(beta_a, r_free, beta_c, r_free_c, beta_b_flux)
 
+    c90 = _load_arm("free62l")
+    b90 = _load_arm("noslip90")
+    late = None
+    if c90 is not None and b90 is not None:
+        ny_c90 = int(c90.get("wall", {}).get("ny") or ny_c)
+        beta_c90 = beta_geom(ny_c90)
+        late = {
+            "beta_c90": beta_c90, "ny_c90": ny_c90,
+            "trend": {arm: {k: window_trend(row, k) for k in FIT_KEYS}
+                      for arm, row in (("A", a), ("B90", b90), ("C90", c90))},
+            # 90T 档取末 2 窗（80–90T）与全 5 窗两种，看趋势是否还在动结论
+            "grid": sensitivity_grid(a, b90, c90, beta_a, beta_c90,
+                                     {"flux": beta_b_flux,
+                                      "wallonly": beta_b_wallonly,
+                                      "selfconsistent": sc_match["beta"]},
+                                     hows=("late2", "mean3")),
+        }
+
     sa = v112.arm_stats(a)
     sb = v112.arm_stats(b)
     sc = v112.arm_stats(c)
@@ -547,6 +599,7 @@ def summarize() -> dict:
                           "stable": v["convention_stable"]}
                       for k, v in per.items()},
         "sensitivity": sens,
+        "late": late,
         "arms": {"A": {"stats": sa, "wall": a.get("wall", {})},
                  "B": {"stats": sb, "wall": b.get("wall", {})},
                  "C": {"stats": sc, "wall": c.get("wall", {})},
@@ -595,6 +648,20 @@ def print_table(s: dict) -> None:
               f"{v['share_flux']['label']}"
               f"{'' if v['convention_stable'] else ' (口径翻转)'}", flush=True)
     print(f"总判读：{s['label']}", flush=True)
+    late = s.get("late")
+    if late:
+        print(f"\n== v1.15 90T 遍历性复核（C90 β={late['beta_c90']:.5f}）==",
+              flush=True)
+        for arm, ks in late["trend"].items():
+            seg = "  ".join(f"{k} {v['pct_per_10T']:+.2f}%/10T"
+                            f"(首末 {v['first_last_pct']:+.1f}%)"
+                            for k, v in ks.items())
+            print(f"  {arm:<4} {seg}", flush=True)
+        for k, v in late["grid"].items():
+            counts = v["counts"]
+            print(f"  {k:<10} stable={v['stable']} counts={counts} "
+                  f"over_se {v['over_se_min']:.2f}-{v['over_se_max']:.2f}",
+                  flush=True)
 
 
 def make_figure(s: dict) -> None:
@@ -667,7 +734,8 @@ def smoke() -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--smoke", action="store_true")
-    ap.add_argument("--cases", default="", help="free62 / free80p，逗号分隔")
+    ap.add_argument("--cases", default="",
+                    help="free62 / free80p / free62l / noslip90，逗号分隔")
     ap.add_argument("--resummarize", action="store_true")
     args = ap.parse_args()
     if args.smoke:
@@ -684,6 +752,7 @@ def main() -> None:
     tgt = flux_beta(beta_geom(NY_A), r_no)
     chosen = height_for_beta(tgt)
     ARMS["free62"]["ny"] = chosen["ny"]
+    ARMS["free62l"]["ny"] = chosen["ny"]        # v1.15 同 ny 拉到 90T
     print(f"目标 β_eff(flux)={tgt:.5f} → ny={chosen['ny']} "
           f"(β={chosen['beta_eff']:.5f}, 残差 {chosen['resid_pct']:.3f}%)", flush=True)
 

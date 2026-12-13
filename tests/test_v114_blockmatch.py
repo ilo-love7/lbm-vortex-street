@@ -223,3 +223,31 @@ def test_sensitivity_grid_covers_nine_combos(v114):
     assert set(g["cl_rms"]["grid"]) >= {"flux|mean3", "selfconsistent|last"}
     # 三点共线构造：A=1.0@0.20，C=1.5@0.27 ⇒ 斜率 7.14/β，预测必大于 A
     assert g["cl_rms"]["grid"]["flux|mean3"]["pred"] > 1.0
+
+
+def test_window_trend_reports_drift(v114):
+    """趋势量（v1.15）：单调下降序列必须报负 %/10T，且首末比与手算一致。"""
+    row = {"windows": [{"index": 3, "k": 9.9}] +
+           [{"index": 4 + i, "t_start": 40.0 + 10 * i, "t_end": 50.0 + 10 * i,
+             "k": v} for i, v in enumerate([0.80, 0.70, 0.60])]}
+    tr = v114.window_trend(row, "k")
+    assert tr["n"] == 3
+    assert tr["pct_per_10T"] < 0
+    assert abs(tr["first"] - 0.80) < 1e-12 and abs(tr["last"] - 0.60) < 1e-12
+    assert abs(tr["first_last_pct"] - (-25.0)) < 1e-9
+    # 完美线性时斜率精确：−0.10/10T ÷ 均值 0.70 → −14.29 %/10T
+    assert abs(tr["pct_per_10T"] - (-14.2857142857)) < 1e-6
+
+
+def test_window_trend_degenerate(v114):
+    """单窗/空窗不许抛异常，返回 nan（由调用方按"不可判趋势"处理）。"""
+    one = {"windows": [{"index": 4, "t_start": 40.0, "t_end": 50.0, "k": 1.0}]}
+    tr = v114.window_trend(one, "k")
+    assert tr["n"] == 1 and tr["pct_per_10T"] != tr["pct_per_10T"]
+    empty = {"windows": []}
+    assert v114.window_trend(empty, "k")["n"] == 0
+
+
+def test_pick_windows_late2(v114):
+    row = {"windows": [{"index": i} for i in range(7)]}
+    assert [w["index"] for w in v114.pick_windows(row, "late2")] == [5, 6]
