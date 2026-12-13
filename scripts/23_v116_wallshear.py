@@ -280,7 +280,6 @@ def summarize() -> dict:
 
     tau_avg = 0.5 * (tau_low + tau_up)
     asym = float(np.nanmax(np.abs(tau_low - tau_up)))
-    cf = skin_friction(tau_avg, np.full_like(tau_avg, np.nan))
 
     # 16 站的剖面量与局地 U
     theta, dstar, u_core, shape = [], [], [], []
@@ -319,8 +318,9 @@ def summarize() -> dict:
                     "order2_pre_station": float(np.mean(tau_st[(xs >= X_PRE[0]) & (xs < X_PRE[1])]))
                     if np.any((xs >= X_PRE[0]) & (xs < X_PRE[1])) else float("nan")},
         "tau_post": {"mean": float(tau_avg[X_POST[0]:X_POST[1]].mean())},
-        "order1_vs_order2_ratio": float(np.nanmean(tau_low1) / np.nanmean(tau_avg))
-        if np.nanmean(tau_avg) != 0 else float("nan"),
+        # 一阶/二阶都用**下半壁**，否则是拿"下壁一阶"比"上下平均二阶"
+        "order1_vs_order2_ratio": float(np.nanmean(tau_low1) / np.nanmean(tau_low))
+        if np.nanmean(tau_low) != 0 else float("nan"),
         "asym_low_vs_up": asym,
         "profile_stations": {"x": [int(v) for v in xs],
                              "theta": [float(v) for v in theta],
