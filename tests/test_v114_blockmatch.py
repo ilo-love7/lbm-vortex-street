@@ -158,3 +158,68 @@ def test_load_arm_falls_back_to_glob(v114, tmp_path, monkeypatch):
     v114.ARMS["free62"]["ny"] = None
     r = v114._load_arm("free62")
     assert r is not None and r["wall"]["ny"] == 61
+
+
+def test_selfconsistent_beta_lands_between_endpoints(v114):
+    """自洽口径（v1.14 后补）：反解必须落在两自由滑移档之间，且能反推回目标。
+
+    这是三口径里唯一"两边都自洽"的那一列——flux 口径把自由滑移的势流位移
+    白送（β 偏高）、wall-only 口径把它全扣（β 偏低），自洽口径解在两者中间。
+    """
+    b1, b2 = v114.beta_geom(80), v114.beta_geom(61)
+    sc = v114.selfconsistent_beta(b1, 1.0234, b2, 1.0135, 0.26689)
+    assert b1 < sc["beta"] < b2, sc
+    assert sc["inside"] is True
+    # 把解出的 β 代回直线，β_eff 应重现目标
+    e = v114.line_at(b1, sc["beta_eff_free1"], b2, sc["beta_eff_free2"], sc["beta"])
+    assert abs(e - 0.26689) < 1e-12, (e, sc)
+    # ny = d/β + 1
+    assert abs(sc["ny"] - (16.0 / sc["beta"] + 1.0)) < 1e-12
+
+
+def test_selfconsistent_beta_flags_outside_and_rejects_degenerate(v114):
+    """目标跑出自由滑移可达区间要标 inside=False（不许静默外推成正解）。"""
+    b1, b2 = v114.beta_geom(80), v114.beta_geom(61)
+    far = v114.selfconsistent_beta(b1, 1.0234, b2, 1.0135, 0.90)
+    assert far["inside"] is False and far["beta"] > b2
+    import pytest
+    with pytest.raises(ValueError):
+        v114.selfconsistent_beta(b1, 1.0, b1, 1.0, 0.25)   # 两点 β_eff 完全相同
+
+
+def test_pick_windows_three_ways(v114):
+    """取窗三法（v1.14 敏感性）：mean3 全用、last 末窗、first 首窗，且只取记录段。"""
+    row = {"windows": [{"index": i, "cl_rms": float(i)} for i in range(7)]}
+    assert [w["index"] for w in v114.pick_windows(row, "mean3")] == [4, 5, 6]
+    assert [w["index"] for w in v114.pick_windows(row, "last")] == [6]
+    assert [w["index"] for w in v114.pick_windows(row, "first")] == [4]
+    import pytest
+    with pytest.raises(ValueError):
+        v114.pick_windows(row, "middle")
+
+
+def test_window_mean_single_window_se_is_window_spread(v114):
+    """单窗的 SE 必须是窗间散度本身，不能是 nan——否则单窗分支被静默当"无噪声"。"""
+    row = {"windows": [{"index": 4, "k": 1.0}, {"index": 5, "k": 2.0},
+                       {"index": 6, "k": 3.0}]}
+    m3, se3 = v114.window_mean(row, "k", "mean3")
+    assert abs(m3 - 2.0) < 1e-12 and abs(se3 - 1.0 / 3 ** 0.5) < 1e-12
+    m1, se1 = v114.window_mean(row, "k", "last")
+    assert abs(m1 - 3.0) < 1e-12 and abs(se1 - 1.0) < 1e-12      # sd=1，n=1
+    assert se1 > se3                                              # 单窗比均值更不确定
+
+
+def test_sensitivity_grid_covers_nine_combos(v114):
+    """3 个 β 口径 × 3 种取窗 = 9 组，且缺窗时不许抛异常（返回 nan 判 no_noise）。"""
+    def row(vals):
+        return {"windows": [{"index": i, "cl_rms": v} for i, v in enumerate(vals)]}
+    a, b, c = (row([9, 9, 9, 9, 1.0, 1.1, 0.9]),
+               row([9, 9, 9, 9, 1.2, 1.25, 1.3]),
+               row([9, 9, 9, 9, 1.5, 1.35, 1.3]))
+    g = v114.sensitivity_grid(a, b, c, 0.20, 0.27,
+                              {"flux": 0.27, "wallonly": 0.24,
+                               "selfconsistent": 0.25}, keys=("cl_rms",))
+    assert len(g["cl_rms"]["grid"]) == 9
+    assert set(g["cl_rms"]["grid"]) >= {"flux|mean3", "selfconsistent|last"}
+    # 三点共线构造：A=1.0@0.20，C=1.5@0.27 ⇒ 斜率 7.14/β，预测必大于 A
+    assert g["cl_rms"]["grid"]["flux|mean3"]["pred"] > 1.0

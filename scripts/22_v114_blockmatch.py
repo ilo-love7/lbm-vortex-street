@@ -176,6 +176,111 @@ def wall_blockage_shift(r_noslip: float, r_free: float) -> dict:
             "d_noslip": float(no), "d_free": float(fr)}
 
 
+def selfconsistent_beta(beta_free1: float, r_free1: float,
+                        beta_free2: float, r_free2: float,
+                        target_eff: float, d: float = D) -> dict:
+    """自洽口径：反解使**自由滑移档自己的 β_eff(flux) 等于目标**的 β 与 ny。
+
+    前两种口径是两个极端：
+    - `flux`：假定自由滑移 δ*≡0，直接令 β_geom = β_eff(B)。会把自由滑移档自身
+      的势流核心加速（≈0.9 lu 位移厚度）零成本吞掉 ⇒ β 定得**偏高**。
+    - `wallonly`：只补偿同高度实测的壁面增量 Δβ ⇒ β 定得**偏低**（它假定自由
+      滑移档的 β_eff 就等于 β_geom）。
+    自洽口径用两个自由滑移点的 β_eff(β) 直线内插后反解，落点必然在两者之间。
+    """
+    r1, r2 = float(r_free1), float(r_free2)
+    e1, e2 = flux_beta(beta_free1, r1), flux_beta(beta_free2, r2)
+    if not (np.isfinite(e1) and np.isfinite(e2)) or abs(e2 - e1) < 1e-15:
+        raise ValueError("两自由滑移点的 β_eff 不可用，无法定线")
+    beta = float(beta_free1) + (float(target_eff) - e1) * \
+        (float(beta_free2) - float(beta_free1)) / (e2 - e1)
+    ny = float(d) / beta + 1.0
+    return {"beta": beta, "ny": ny, "ny_int": int(round(ny)),
+            "beta_eff_free1": e1, "beta_eff_free2": e2,
+            "inside": bool(min(e1, e2) <= float(target_eff) <= max(e1, e2))}
+
+
+# ---------------------------------------------------------------- 纯函数：敏感性
+def pick_windows(row: dict, how: str, n: int = N_WIN,
+                 first: int = FIRST_REC_INDEX) -> list[dict]:
+    """从记录窗里按 `how` 取一组：`mean3`（全用）/ `last`（末窗）/ `first`（首窗）。
+
+    v1.14 的 C 档在 40–70T 内 Cl_rms 单调降 22%（0.808→0.626），不是遍历态；
+    A 档只抖 ±3%、B 档缓升 8%。所以"取哪几个窗"本身就是个自由度，必须显式扫。
+    """
+    ws = [w for w in row.get("windows", []) if w.get("index", -1) >= first][:n]
+    if how == "mean3":
+        return ws
+    if how == "last":
+        return ws[-1:]
+    if how == "first":
+        return ws[:1]
+    raise ValueError(f"未知取窗方式 {how}")
+
+
+def window_mean(row: dict, key: str, how: str = "mean3") -> tuple:
+    """该量在所选窗上的均值与标准误。
+
+    SE 一律用**全 3 窗的窗间散度**除以实际取用窗数开方：单窗就是 1 个抽样，
+    它的标准误等于窗间分布的标准差本身（而不是 nan）——否则单窗分支会被静默
+    判成"没有噪声"。
+    """
+    allv = np.array([w.get(key, np.nan) for w in pick_windows(row, "mean3")],
+                    dtype=float)
+    allv = allv[np.isfinite(allv)]
+    sd = float(allv.std(ddof=1)) if allv.size > 1 else float("nan")
+    sel = np.array([w.get(key, np.nan) for w in pick_windows(row, how)],
+                   dtype=float)
+    sel = sel[np.isfinite(sel)]
+    if sel.size == 0:
+        return float("nan"), float("nan")
+    se = float(sd / np.sqrt(sel.size)) if np.isfinite(sd) else float("nan")
+    return float(sel.mean()), se
+
+
+def sensitivity_grid(a: dict, b: dict, c: dict, beta_a: float, beta_c: float,
+                     betas: dict, keys=FIT_KEYS) -> dict:
+    """3 个 β 口径 × 3 种取窗 = 9 组，逐量给出解释比与残差标签。
+
+    目的不是挑一组好看的数，而是标出"哪些判读在所有 9 组里都不变"。
+    """
+    out = {}
+    for k in keys:
+        grid = {}
+        for cname, beta_b in betas.items():
+            for how in ("mean3", "last", "first"):
+                ya, sa_ = window_mean(a, k, how)
+                yc, sc_ = window_mean(c, k, how)
+                yb, sb_ = window_mean(b, k, how)
+                se_a = sa_ if np.isfinite(sa_) else 0.0
+                se_c = sc_ if np.isfinite(sc_) else 0.0
+                se_b = sb_ if np.isfinite(sb_) else 0.0
+                p = predict_at(beta_a, ya, beta_c, yc, beta_b, se_a, se_c)
+                comb = float(np.sqrt(se_b ** 2 + p["se"] ** 2))
+                r = residual_verdict(yb, p["pred"], comb)
+                s = explain_share(p["pred"], ya, yb)
+                grid[f"{cname}|{how}"] = {"pred": p["pred"], "B": yb, "A": ya,
+                                          "share": s["share"], "label": s["label"],
+                                          "over_se": r["over_se"],
+                                          "resid_label": r["label"]}
+        labels = {v["resid_label"] for v in grid.values()}
+        spreads = [v["over_se"] for v in grid.values()
+                   if np.isfinite(v["over_se"])]
+        counts = {}
+        for v in grid.values():
+            counts[v["resid_label"]] = counts.get(v["resid_label"], 0) + 1
+        out[k] = {"grid": grid,
+                  "resid_labels": sorted(labels),
+                  "counts": counts,
+                  # ≥7/9 组同标签才算"换口径/换窗仍成立"
+                  "stable": max(counts.values()) >= 7 if counts else False,
+                  "same_sign": len({bool(v["B"] > v["pred"])
+                                    for v in grid.values()}) == 1,
+                  "over_se_min": float(min(spreads)) if spreads else float("nan"),
+                  "over_se_max": float(max(spreads)) if spreads else float("nan")}
+    return out
+
+
 # ---------------------------------------------------------------- 纯函数：直线预测
 def line_at(x1: float, y1: float, x2: float, y2: float, x: float) -> float:
     if abs(x2 - x1) < 1e-15:
@@ -369,11 +474,16 @@ def summarize() -> dict:
     beta_b_flux = flux_beta(beta_a, r_no)
     shift = wall_blockage_shift(r_no, r_free)
     beta_b_wallonly = beta_a + shift["delta_beta"]
+    r_free_c = float(c.get("wall", {}).get("u_core_over_uin"))
+    sc_match = selfconsistent_beta(beta_a, r_free, beta_c, r_free_c, beta_b_flux)
 
     sa = v112.arm_stats(a)
     sb = v112.arm_stats(b)
     sc = v112.arm_stats(c)
     chk = crosscheck_probe_arm(ap, a)
+    sens = sensitivity_grid(a, b, c, beta_a, beta_c,
+                            {"flux": beta_b_flux, "wallonly": beta_b_wallonly,
+                             "selfconsistent": sc_match["beta"]})
 
     per = {}
     for k in FIT_KEYS:
@@ -385,18 +495,28 @@ def summarize() -> dict:
         se_b = sb_ / np.sqrt(max(sb[k]["n"], 1)) if np.isfinite(sb_) else float("nan")
         p_flux = predict_at(beta_a, ya, beta_c, yc, beta_b_flux, se_a, se_c)
         p_wall = predict_at(beta_a, ya, beta_c, yc, beta_b_wallonly, se_a, se_c)
+        p_sc = predict_at(beta_a, ya, beta_c, yc, sc_match["beta"], se_a, se_c)
         comb = float(np.sqrt((se_b if np.isfinite(se_b) else 0.0) ** 2
                              + p_flux["se"] ** 2))
+        r_flux = residual_verdict(yb, p_flux["pred"], comb)
+        r_wall = residual_verdict(yb, p_wall["pred"], comb)
+        r_sc = residual_verdict(yb, p_sc["pred"], comb)
         per[k] = {
             "A_free80": ya, "C_free_nc": yc, "B_noslip": yb,
             "pred_flux": p_flux["pred"], "pred_wallonly": p_wall["pred"],
+            "pred_selfconsistent": p_sc["pred"],
             "slope_per_beta": p_flux["slope"],
             "se_a": se_a, "se_c": se_c, "se_b": se_b,
             "se_comb": comb,
             "share_flux": explain_share(p_flux["pred"], ya, yb),
             "share_wallonly": explain_share(p_wall["pred"], ya, yb),
-            "resid_flux": residual_verdict(yb, p_flux["pred"], comb),
-            "resid_wallonly": residual_verdict(yb, p_wall["pred"], comb),
+            "share_selfconsistent": explain_share(p_sc["pred"], ya, yb),
+            "resid_flux": r_flux, "resid_wallonly": r_wall,
+            "resid_selfconsistent": r_sc,
+            # 口径稳健性：三列的显著性判读是否一致（不一致就说明该量"看口径"）
+            "convention_labels": [r_flux["label"], r_wall["label"], r_sc["label"]],
+            "convention_stable": len({r_flux["label"], r_wall["label"],
+                                      r_sc["label"]}) == 1,
             "extrapolated": p_flux["extrapolated"] or p_wall["extrapolated"],
         }
 
@@ -418,17 +538,24 @@ def summarize() -> dict:
         "beta": {"a_free80": beta_a, "c_free": beta_c, "ny_c": ny_c,
                  "b_noslip_flux": beta_b_flux,
                  "b_noslip_wallonly": beta_b_wallonly,
-                 "target_flux": BETA_NOSLIP_FLUX_FALLBACK},
+                 "target_flux": BETA_NOSLIP_FLUX_FALLBACK,
+                 "selfconsistent": sc_match},
         "probe": {"u_core_noslip": r_no, "u_core_free80": r_free,
+                  "u_core_free_c": r_free_c,
                   "wall_shift": shift, "crosscheck": chk},
+        "stability": {k: {"convention_labels": v["convention_labels"],
+                          "stable": v["convention_stable"]}
+                      for k, v in per.items()},
+        "sensitivity": sens,
         "arms": {"A": {"stats": sa, "wall": a.get("wall", {})},
                  "B": {"stats": sb, "wall": b.get("wall", {})},
                  "C": {"stats": sc, "wall": c.get("wall", {})},
                  "A_probe": {"wall": ap.get("wall", {})}},
         "per_key": per, "label": overall,
         "definition": "explained=(pred−A)/(B−A)，pred 取自自由滑移 A→C 的 β 直线；"
-                      "flux 口径把前站加速全算作位移，wall-only 口径先扣掉 A' 的"
-                      "势流部分；两者同时报，不挑一个当真值",
+                      "三列口径：flux（自由滑移 δ*≡0）/ wall-only（扣掉 A' 势流部分）"
+                      "/ self-consistent（令自由滑移自身 β_eff(β) 等于目标后反解 β）；"
+                      "三列同时报，不挑一个当真值，`stability` 记录读数是否随口径翻转",
     }
     RESULTS.mkdir(parents=True, exist_ok=True)
     out = RESULTS / "v114_blockmatch.json"
@@ -448,17 +575,25 @@ def print_table(s: dict) -> None:
           f"{b['c_free']:.5f}  B(noslip) flux={b['b_noslip_flux']:.5f} "
           f"wall-only={b['b_noslip_wallonly']:.5f}", flush=True)
     sh = s["probe"]["wall_shift"]
+    scm = b.get("selfconsistent") or {}
     print(f"u_core/u_in: noslip={s['probe']['u_core_noslip']:.4f} "
-          f"free80={s['probe']['u_core_free80']:.4f} ⇒ 纯壁面 Δβ="
+          f"free80={s['probe']['u_core_free80']:.4f} "
+          f"free_c={s['probe']['u_core_free_c']:.4f} ⇒ 纯壁面 Δβ="
           f"{sh['delta_beta']:.5f} (Δδ*={sh['delta_star']:.2f} lu)", flush=True)
-    print(f"{'量':<10}{'A':>10}{'C':>10}{'B':>10}{'pred':>10}"
-          f"{'解释比':>9}{'残差/SE':>10}  判读", flush=True)
+    if scm:
+        print(f"自洽口径：目标 β_eff={b['b_noslip_flux']:.5f} → β={scm['beta']:.5f} "
+              f"(ny≈{scm['ny']:.1f})，区间内={scm['inside']}", flush=True)
+    print(f"{'量':<10}{'A':>9}{'C':>9}{'B':>9}"
+          f"{'pred(f)':>9}{'pred(w)':>9}{'pred(sc)':>9}{'解释比':>8}{'残差/SE':>9}  判读",
+          flush=True)
     for k, v in s["per_key"].items():
-        print(f"{k:<10}{v['A_free80']:>10.5f}{v['C_free_nc']:>10.5f}"
-              f"{v['B_noslip']:>10.5f}{v['pred_flux']:>10.5f}"
-              f"{v['share_flux']['share']:>9.3f}"
-              f"{v['resid_flux']['over_se']:>10.2f}  "
-              f"{v['share_flux']['label']}", flush=True)
+        print(f"{k:<10}{v['A_free80']:>9.5f}{v['C_free_nc']:>9.5f}"
+              f"{v['B_noslip']:>9.5f}{v['pred_flux']:>9.5f}"
+              f"{v['pred_wallonly']:>9.5f}{v['pred_selfconsistent']:>9.5f}"
+              f"{v['share_flux']['share']:>8.3f}"
+              f"{v['resid_flux']['over_se']:>9.2f}  "
+              f"{v['share_flux']['label']}"
+              f"{'' if v['convention_stable'] else ' (口径翻转)'}", flush=True)
     print(f"总判读：{s['label']}", flush=True)
 
 
@@ -480,14 +615,26 @@ def make_figure(s: dict) -> None:
         ax.plot(xs, ys, "o-", color="#1f77b4", label="free-slip (measured)")
         ax.plot([b["b_noslip_flux"]], [v["B_noslip"]], "s", color="#d62728",
                 label="no-slip (measured)")
-        ax.plot([b["b_noslip_flux"]], [v["pred_flux"]], "^", mfc="none",
-                color="#2ca02c", label="blockage prediction")
+        # 三个 β 口径的预测点（v1.14 核心：同一个"匹配阻塞"有三个答案）
+        scm = b.get("selfconsistent") or {}
+        marks = [(b["b_noslip_flux"], v["pred_flux"], "^", "flux (ny=61)"),
+                 (scm.get("beta"), v["pred_selfconsistent"], "v",
+                  f"self-consistent (ny={scm.get('ny', float('nan')):.1f})"),
+                 (b["b_noslip_wallonly"], v["pred_wallonly"], "D",
+                  "wall-only (ny=66.6)")]
+        for x, y, mk, lab in marks:
+            if x is None or y is None:
+                continue
+            ax.plot([x], [y], mk, mfc="none", color="#2ca02c", ms=5,
+                    label="blockage prediction" if mk == "^" else None)
+        ax.annotate("", xy=(marks[1][0], marks[1][1]), xytext=(marks[2][0], marks[2][1]),
+                    arrowprops=dict(arrowstyle="<->", color="#2ca02c", lw=0.9))
         ax.vlines(b["b_noslip_flux"], v["pred_flux"], v["B_noslip"],
                   color="#7f7f7f", ls=":", lw=1.0)
         ax.set_xlabel("beta_eff")
         ax.set_ylabel(name)
         ax.grid(alpha=0.25)
-    axes[0].legend(fontsize=7, loc="best")
+    axes[0].legend(fontsize=6.5, loc="best")
     fig.suptitle(f"v1.14 blockage decoupling (Re={s['re']:.0f}, "
                  f"Lz={s['lz_over_d']:.0f}D)", fontsize=9)
     fig.tight_layout()
@@ -508,8 +655,13 @@ def smoke() -> None:
     assert abs(line_at(0, 0, 1, 2, 0.5) - 1.0) < 1e-15
     sh = wall_blockage_shift(1.0688, 1.02)
     assert 0.0 < sh["delta_beta"] < 0.1, sh
+    # 自洽反解：目标落在自由滑移 β_eff 区间内时必须解在两端 β 之间
+    sc = selfconsistent_beta(beta_geom(80), 1.0234, beta_geom(61), 1.0135, tgt)
+    assert beta_geom(80) < sc["beta"] < beta_geom(61), sc
+    assert sc["inside"] is True, sc
     print(f"smoke ok: target β={tgt:.5f} → ny={got['ny']} "
-          f"(β={got['beta_eff']:.5f}, {got['resid_pct']:.3f}%)", flush=True)
+          f"(β={got['beta_eff']:.5f}, {got['resid_pct']:.3f}%)；"
+          f"自洽 ny≈{sc['ny']:.1f}", flush=True)
 
 
 def main() -> None:
