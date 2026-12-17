@@ -178,22 +178,35 @@ def test_nearest_bin(v117):
 
 def test_fit_wavenumber_recovers_travelling_wave(v117):
     x = np.arange(10.0, 271.0, 20.0)
-    k0 = 0.12                                  # λ = 52.4 lu ≈ 3.3D
+    k0 = 0.10                                  # λ = 62.8 lu ≈ 3.9D
     rng = np.random.default_rng(9)
     amp = 0.5 + rng.random(x.size)
-    phase = k0 * x + 0.4
-    wk = v117.fit_wavenumber(x, amp, phase, nk=4000)
-    assert abs(wk["k"] - k0) / k0 < 0.01
+    # 下游行波：y ≈ cos(ωt + φ0 − k0·x) ⇒ 相位沿 +x 递减
+    phase = 0.4 - k0 * x
+    wk = v117.fit_wavenumber(x, amp, phase)
+    assert abs(wk["k_downstream"] - k0) / k0 < 0.01
+    assert wk["direction"] == "downstream"
     assert abs(wk["wavelength"] - 2 * np.pi / k0) < 0.5
     assert wk["order"] > 0.999
+    assert abs(wk["k_nyquist"] - np.pi / 20.0) < 1e-12
     assert wk["k_grid"].size == 4000
+    # 上行波：相位沿 +x 递增 ⇒ 有符号 k_d 为负
+    wk_up = v117.fit_wavenumber(x, amp, 0.4 + k0 * x)
+    assert wk_up["k_downstream"] < 0 and wk_up["direction"] == "upstream"
+    assert abs(abs(wk_up["k_downstream"]) - k0) / k0 < 0.01
+    # 跨站相位增量超过 π（k>k_nyq）在 20 lu 站距上不可分辨 ⇒ 必须报错
+    with pytest.raises(ValueError):
+        v117.fit_wavenumber(x, amp, phase, kmin=0.0, kmax=0.6)
+    with pytest.raises(ValueError):
+        v117.fit_wavenumber(x, amp, phase, kmin=0.2, kmax=0.3)
     # 真实行波的置换检验 p 应落在最小可分辨下界
-    pv = v117.wavenumber_pvalue(x, amp, wk["order"], nk=400, nperm=99)
+    pv = v117.wavenumber_pvalue(x, amp, wk["order"], -0.15, 0.15,
+                                nk=400, nperm=99)
     assert pv["p_value"] <= 0.02
     # 随机相位 ⇒ 有序度没那么罕见，p 不显著
-    wk2 = v117.fit_wavenumber(x, amp, rng.uniform(0, 2 * np.pi, x.size),
-                              nk=400)
-    pv2 = v117.wavenumber_pvalue(x, amp, wk2["order"], nk=400, nperm=199)
+    wk2 = v117.fit_wavenumber(x, amp, rng.uniform(0, 2 * np.pi, x.size))
+    pv2 = v117.wavenumber_pvalue(x, amp, wk2["order"], -0.15, 0.15,
+                                 nk=400, nperm=199)
     assert pv2["p_value"] > 0.05
     assert pv2["null_median"] > 0.3
     with pytest.raises(ValueError):
@@ -203,7 +216,7 @@ def test_fit_wavenumber_recovers_travelling_wave(v117):
     with pytest.raises(ValueError):
         v117.fit_wavenumber(x, amp, phase, kmin=0.6, kmax=0.1)
     with pytest.raises(ValueError):
-        v117.wavenumber_pvalue(x, amp, 0.5, nperm=0)
+        v117.wavenumber_pvalue(x, amp, 0.5, -0.15, 0.15, nperm=0)
 
 
 def test_verdict_labels(v117):

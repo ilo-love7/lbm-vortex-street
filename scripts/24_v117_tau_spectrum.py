@@ -42,7 +42,13 @@ v1.16 §31.8 把「用已有 npz 做 τ_w 时空谱」列为下一步 (a)，理�
 - 行波：波数扫描有序度 r 配合置换检验（保留实际振幅、相位均匀随机 2000 次、
   种子固定）：p ≤0.01 `coherent_travelling_wave`；0.01–0.05 `partial`；>0.05
   `no_coherent_wave`。**不能拿 r 硬卡阈值**——扫描取最大使随机相位的 r 零分布
-  中位数约 0.54（p95≈0.68、p99≈0.74），r=0.6 毫无显著性。
+  中位数约 0.55–0.60（p95≈0.68–0.74），r=0.6 毫无显著性。
+  **实现修正（2026-12-17，跑完复盘时发现，写明不改判据）**：首版把波段写成
+  k∈[2π/200, 2π/16] 且只扫正号 `e^{i(φ−kx)}`，有两处错——① 上界 0.393 rad/lu
+  超过空间 Nyquist k_nyq=π/Δx=0.157（20 lu 站距），允许了跨站 Δφ=4.63 rad 的
+  混叠解（报出 λ=1.70D）；② 正号对应上行波，向下游传播的相位沿 +x 递减，
+  应扫有符号 `k_d` 并取 `e^{i(φ+k_d x)}`。真实解是 Δφ−2π = −1.65 rad/站 ⇒
+  k_d≈+0.083 rad/lu、λ≈76 lu≈4.7D、c≈1.2U（下游）。阈值 p 不变，仅改实现。
 - 频率一致性：Cl 记录段谱峰 St 与 v1.16 `full`（60–70T、全步）St 的相对差
   ≤2% ⇒ `same_frequency`（>2% 记 `frequency_mismatch` 并照实报告）。
 - 混叠审计：v1.16 npz 实测峰 St 与 aliasing 预测 0.151 的相对差 ≤10% ⇒
@@ -56,8 +62,9 @@ v1.16 §31.8 把「用已有 npz 做 τ_w 时空谱」列为下一步 (a)，理�
 - Welch 相干：分段先去均值、Hann 窗；γ²=|ΣX conj(Y)|²/(Σ|X|²Σ|Y|²)，
   phase = angle(ΣX conj(Y)) = φ_x − φ_y（x=Cl, y=τ）。
 - lock-in 相位定义 y ≈ mean + amp·cos(2πf(t−t0)+phase)，t0 为记录段首样本。
-- 波数拟合：order(k) = |Σ A_j e^{i(φ_j−k x_j)}| / Σ A_j，
-  网格 k∈[2π/200, 2π/16]（λ∈[16,200] lu，1D–12.5D）4000 点。
+- 波数拟合：order(k_d) = |Σ A_j e^{i(φ_j + k_d x_j)}| / Σ A_j（k_d 有符号、
+  下游为正：y≈A cos(ωt+φ0−k_d x)），网格 k_d∈[−k_nyq, k_nyq]，
+  k_nyq = π/Δx = π/20 = 0.157 rad/lu（λ≥40 lu=2.5D 才可分辨），4000 点。
 """
 from __future__ import annotations
 
@@ -285,14 +292,18 @@ def nearest_bin(freqs, f: float) -> int:
     return int(np.argmin(np.abs(fr - f)))
 
 
-def fit_wavenumber(x, amp, phase, kmin: float = 0.031416,
-                   kmax: float = 0.392699, nk: int = 4000) -> dict:
-    """由复振幅 A_j e^{iφ_j} 扫波数 k，最大化 |Σ A_j e^{i(φ_j−k x_j)}|/ΣA_j。
+def fit_wavenumber(x, amp, phase, kmin: float | None = None,
+                   kmax: float | None = None, nk: int = 4000) -> dict:
+    """由复振幅 A_j e^{iφ_j} 扫**有符号下游波数** k_d，最大化
+    |Σ A_j e^{i(φ_j + k_d x_j)}| / ΣA_j。
 
-    默认波段 λ∈[16, 200] lu（1D–12.5D）：14 站跨 260 lu，波长比这更长时
-    一条波都装不下、斜率不可定；更短时相位混叠与±π 缠绕从物理上分不开。
-    注意：有序度 r 的零分布并不低（随机相位下扫描取最大，中位数约 0.54），
-    所以判读**必须**用 `wavenumber_pvalue` 的置换检验，不能拿 r 硬卡阈值。
+    模型：y ≈ A cos(ωt + φ0 − k_d x)（k_d>0 向下游行进，相位沿 +x 递减）。
+    默认波段 ±k_nyq，k_nyq = π/Δx（x=20 lu 站距 ⇒ 0.157 rad/lu）：超过
+    Nyquist 的波数在 20 lu 采样上不可分辨，必须截掉（v1.17 首版把上界
+    放到 0.393 且只扫正 k，算出的 λ=1.70D 是跨站 Δφ=4.63 rad 的混叠像；
+    减去 2π 得 −1.65 rad ⇒ k_d≈+0.083、λ≈76 lu）。k_d<0 表示上行。
+    注意：有序度 r 的零分布不低（含 k≈0 的随机相位，中位数 ~0.6），
+    判读必须用 `wavenumber_pvalue` 的置换检验。
     """
     xs = np.asarray(x, dtype=float)
     aa = np.asarray(amp, dtype=float)
@@ -301,15 +312,24 @@ def fit_wavenumber(x, amp, phase, kmin: float = 0.031416,
         raise ValueError("x/amp/phase 必须等长一维")
     if xs.size < 3:
         raise ValueError(f"至少 3 站，得到 {xs.size}")
-    if not (kmin > 0 and kmax > kmin):
-        raise ValueError("波数范围非法")
-    if nk < 16:
-        raise ValueError("nk 至少 16")
     if np.any(aa < 0) or float(aa.sum()) <= 0:
         raise ValueError("amp 非负且总和为正")
-    grid = np.linspace(kmin, kmax, nk)
+    dx = np.diff(np.sort(xs))
+    if np.any(dx <= 0):
+        raise ValueError("x 必须互异")
+    k_nyq = float(np.pi / np.median(dx))
+    lo = -k_nyq if kmin is None else float(kmin)
+    hi = k_nyq if kmax is None else float(kmax)
+    if not (hi > lo):
+        raise ValueError(f"波数范围非法：[{lo}, {hi}]")
+    if abs(lo) > k_nyq * (1 + 1e-9) or abs(hi) > k_nyq * (1 + 1e-9):
+        raise ValueError(f"波数越出空间 Nyquist ±{k_nyq:.4f}："
+                         f"[{lo}, {hi}]")
+    if nk < 16:
+        raise ValueError("nk 至少 16")
+    grid = np.linspace(lo, hi, nk)
     z = aa * np.exp(1j * ph)
-    order = np.abs(np.exp(-1j * np.outer(xs, grid)).T @ z) / aa.sum()
+    order = np.abs(np.exp(1j * np.outer(xs, grid)).T @ z) / aa.sum()
     i = int(np.argmax(order))
     kb, rb = float(grid[i]), float(order[i])
     if 0 < i < nk - 1:
@@ -318,31 +338,42 @@ def fit_wavenumber(x, amp, phase, kmin: float = 0.031416,
         if den != 0:
             d = float(np.clip(0.5 * (y0 - y2) / den, -0.5, 0.5))
             kb = float(grid[i] + d * (grid[1] - grid[0]))
-    return {"k": kb, "wavelength": float(2.0 * np.pi / kb), "order": rb,
+    kdom = max(abs(kb), 1e-9)
+    return {"k_downstream": kb,
+            "wavelength": float(2.0 * np.pi / kdom),
+            "direction": "downstream" if kb >= 0 else "upstream",
+            "order": rb, "k_nyquist": k_nyq,
             "k_grid": grid, "order_grid": order}
 
 
-def wavenumber_pvalue(x, amp, obs_order: float, kmin: float = 0.031416,
-                      kmax: float = 0.392699, nk: int = 4000,
+def wavenumber_pvalue(x, amp, obs_order: float, kmin: float,
+                      kmax: float, nk: int = 4000,
                       nperm: int = 2000, seed: int = 20261217,
                       block: int = 200) -> dict:
-    """置换检验：保留振幅分布、相位均匀随机，重复扫描取最大有序度。
+    """置换检验：保留振幅分布、相位均匀随机，在**同一有符号波段**扫描
+    取最大有序度（模型同 fit_wavenumber：e^{i(φ+kx)}）。
 
-    p = (1 + #{null_max ≥ obs}) / (1 + nperm)。nperm=2000 时最小可分辨
+    p = (1 + #{null_max ≥ obs}) / (1 + nperm)；nperm=2000 时最小可分辨
     p≈5e-4。种子固定，结果可复现。
     """
     xs = np.asarray(x, dtype=float)
     aa = np.asarray(amp, dtype=float)
     if xs.ndim != 1 or xs.size != aa.size or xs.size < 3:
         raise ValueError("x/amp 必须等长一维且至少 3 站")
-    if not (kmin > 0 and kmax > kmin) or nk < 16:
+    if not (kmax > kmin) or nk < 16:
         raise ValueError("波段或网格非法")
+    dx = np.diff(np.sort(xs))
+    if np.any(dx <= 0):
+        raise ValueError("x 必须互异")
+    k_nyq = float(np.pi / np.median(dx))
+    if abs(kmin) > k_nyq * (1 + 1e-9) or abs(kmax) > k_nyq * (1 + 1e-9):
+        raise ValueError(f"波数越出空间 Nyquist ±{k_nyq:.4f}")
     if nperm < 1 or block < 1:
         raise ValueError("nperm/block 必须为正")
     if np.any(aa < 0) or float(aa.sum()) <= 0:
         raise ValueError("amp 非负且总和为正")
     grid = np.linspace(kmin, kmax, nk)
-    rot = np.exp(-1j * np.outer(xs, grid))       # (nst, nk)
+    rot = np.exp(1j * np.outer(xs, grid))       # (nst, nk)
     rng = np.random.default_rng(seed)
     tot = float(aa.sum())
     ge = 0
@@ -532,7 +563,7 @@ def _crosscheck_v116(z) -> dict:
     if pz116.exists():
         d = np.load(pz116)
         step = V116_EVERY // PROBE_EVERY
-        n = min(d["tau_low"].shape[0], z["tau_low"].shape[0] // step)
+        n = min(d["tau_low"].shape[0], len(z["tau_low"][::step]))
         tl_new = z["tau_low"][::step][:n].astype(float)
         tu_new = z["tau_up"][::step][:n].astype(float)
         tl_old = d["tau_low"][:n].astype(float)
@@ -548,6 +579,18 @@ def _crosscheck_v116(z) -> dict:
         p116p = d["prof"][:n].astype(float)
         p117p = z["prof"][::step][:n].astype(float)
         out["prof_max_abs_diff"] = float(np.abs(p116p - p117p).max())
+        # 记录段 30T 平均：v1.17 的 248 点 vs v1.16 的 62 点（同窗口）
+        m117 = z["t"] >= T_TRANS
+        m116 = d["t"] >= T_TRANS
+        a117 = 0.5 * (z["tau_low"][m117].astype(float)
+                      + z["tau_up"][m117].astype(float)).mean(axis=0)
+        a116 = 0.5 * (d["tau_low"][m116].astype(float)
+                      + d["tau_up"][m116].astype(float)).mean(axis=0)
+        rel = np.abs(a117 - a116) / np.maximum(np.abs(a116), 1e-12)
+        out["record_mean_rel_max"] = float(rel.max())
+        out["record_mean_rel_median"] = float(np.median(rel))
+        out["record_mean_n117"] = int(m117.sum())
+        out["record_mean_n116"] = int(m116.sum())
     return out
 
 
@@ -648,13 +691,16 @@ def summarize() -> dict:
 
     # 4) 逐站 lock-in / 相干
     li_a, li_s, gam_a, gam_s, coh_ph = [], [], [], [], []
-    amp_rel = []
+    amp_rel, amp_rel_s = [], []
+    l2_a, l2_s = [], []
     coh_first = None
     for j, x in enumerate(xs):
         aj = walls["anti"][:, x]
         sj = walls["sym"][:, x]
         la = lockin_fit(tr, aj, f0)
         ls = lockin_fit(tr, sj, f0)
+        l2a = lockin_fit(tr, aj, 2.0 * f0)
+        l2s = lockin_fit(tr, sj, 2.0 * f0)
         ca = welch_coherence(cl_r, aj, WELCH_NPERSEG, WELCH_NOVERLAP, fs=fs)
         cs = welch_coherence(cl_r, sj, WELCH_NPERSEG, WELCH_NOVERLAP, fs=fs)
         kb = nearest_bin(ca["freqs"], f0)
@@ -664,6 +710,10 @@ def summarize() -> dict:
         li_a.append({"amp": la["amp"], "phase": la["phase"], "r2": la["r2"]})
         li_s.append({"amp": ls["amp"], "phase": ls["phase"], "r2": ls["r2"]})
         amp_rel.append(la["amp"] / mean_tau if mean_tau > 0 else float("nan"))
+        amp_rel_s.append(ls["amp"] / mean_tau if mean_tau > 0
+                         else float("nan"))
+        l2_a.append(float(l2a["r2"]))
+        l2_s.append(float(l2s["r2"]))
         gam_a.append(float(ca["gamma2"][kb]))
         gam_s.append(float(cs["gamma2"][kb]))
         coh_ph.append(float(ca["phase"][kb]))
@@ -672,15 +722,19 @@ def summarize() -> dict:
     thr = gamma_threshold(int(coh_first["nseg"]), COH_ALPHA)
     r2_a = np.asarray([d["r2"] for d in li_a], float)
     r2_s = np.asarray([d["r2"] for d in li_s], float)
+    cl_li = lockin_fit(tr, cl_r, f0)
     out["stations"] = {
         "x": [int(v) for v in xs],
         "amp_anti": [float(d["amp"]) for d in li_a],
         "amp_sym": [float(d["amp"]) for d in li_s],
         "amp_rel_anti": [float(v) for v in amp_rel],
+        "amp_rel_sym": [float(v) for v in amp_rel_s],
         "phase_anti": [float(d["phase"]) for d in li_a],
         "phase_sym": [float(d["phase"]) for d in li_s],
         "r2_anti": [float(v) for v in r2_a],
         "r2_sym": [float(v) for v in r2_s],
+        "r2_anti_2f": [float(v) for v in l2_a],
+        "r2_sym_2f": [float(v) for v in l2_s],
         "gamma_anti": [float(v) for v in gam_a],
         "gamma_sym": [float(v) for v in gam_s],
         "coh_phase_anti": [float(v) for v in coh_ph],
@@ -710,22 +764,48 @@ def summarize() -> dict:
         "r2_sym_median": float(np.nanmedian(r2_s)),
         "r2_anti_max": float(np.nanmax(r2_a)),
         "r2_anti_min": float(np.nanmin(r2_a)),
+        "r2_anti_2f_median": float(np.nanmedian(l2_a)),
+        "r2_sym_2f_median": float(np.nanmedian(l2_s)),
+        "cl_amp": float(cl_li["amp"]),
+        "cl_r2": float(cl_li["r2"]),
+        "cl_phase": float(cl_li["phase"]),
         "verdict": line_verdict(float(np.nanmedian(r2_a))),
     }
 
-    # 5) 空间波：反对称分量 f0 的复振幅
+    # 5) 空间波：反对称分量 f0 的复振幅（有符号下游波数，带空间 Nyquist 限制）
     ph = np.asarray([d["phase"] for d in li_a], float)
     am = np.asarray([d["amp"] for d in li_a], float)
     wk = fit_wavenumber(xs.astype(float), am, ph)
-    pv = wavenumber_pvalue(xs.astype(float), am, wk["order"])
-    freq_per_step = f0 / T_REF               # cycles / 步
-    c_phase = 2.0 * np.pi * freq_per_step / wk["k"]   # lu / 步
+    k_nyq = wk["k_nyquist"]
+    pv = wavenumber_pvalue(xs.astype(float), am, wk["order"],
+                           kmin=-k_nyq, kmax=k_nyq)
+    omega_step = 2.0 * np.pi * (f0 / T_REF)   # rad / 步
+    k_d = wk["k_downstream"]
+    c_phase = omega_step / k_d if abs(k_d) > 1e-12 else float("nan")
+    # 参照：v1.16 同算例 30T 平均剖面的尾迹中段 u_core（x=130–190 中位数）
+    u_core_mid = float("nan")
+    p_v116 = RESULTS / "v116_wallshear.json"
+    if p_v116.exists():
+        try:
+            ps = json.loads(p_v116.read_text(encoding="utf-8"))["profile_stations"]
+            uc = np.asarray(ps["u_core"], float)
+            xp = np.asarray(ps["x"], float)
+            sel = (xp >= 130) & (xp <= 190)
+            if sel.any():
+                u_core_mid = float(np.median(uc[sel]))
+        except Exception:
+            u_core_mid = float("nan")
     out["spatial"] = {
-        "k_rad_per_lu": wk["k"],
+        "k_downstream_rad_per_lu": k_d,
+        "direction": wk["direction"],
         "wavelength_lu": wk["wavelength"],
         "wavelength_over_D": wk["wavelength"] / D,
         "phase_speed": c_phase,
         "phase_speed_over_U": c_phase / U_IN,
+        "u_core_mid": u_core_mid,
+        "phase_speed_over_ucore_mid": c_phase / u_core_mid
+        if (np.isfinite(u_core_mid) and u_core_mid > 0) else float("nan"),
+        "k_nyquist": k_nyq,
         "order": wk["order"],
         "order_p": pv["p_value"],
         "null_median": pv["null_median"],
@@ -746,7 +826,11 @@ def summarize() -> dict:
     SUMMARY.write_text(json.dumps(out, ensure_ascii=False, indent=1),
                        encoding="utf-8")
     make_figure(out, tr, cl_r, walls, xs, sp_cl, li_a, gam_a, gam_s, thr, wk)
-    print(f"summary -> {SUMMARY.relative_to(ROOT)}", flush=True)
+    try:
+        shown = SUMMARY.relative_to(ROOT)
+    except ValueError:
+        shown = SUMMARY
+    print(f"summary -> {shown}", flush=True)
     print(f"St_peak={st_peak:.4f} f0={f0:.4f}/T | gamma_anti_med="
           f"{cv['gamma_anti_median']:.3f} gamma_sym_med="
           f"{cv['gamma_sym_median']:.3f} thr={thr:.3f} -> {cv['label']}",
@@ -807,6 +891,7 @@ def make_figure(out, tr, cl_r, walls, xs, sp_cl, li_a, gam_a, gam_s, thr,
     b2.plot(xs, ph, "s--", ms=3.0, color="#2980b9", label="phase")
     b2.set_ylabel("phase / rad", fontsize=7.5, color="#2980b9")
     b2.tick_params(axis="y", labelcolor="#2980b9", labelsize=7)
+    b.axvline(80, color="#7f7f7f", lw=0.8, ls=":")
     b.set_title(f"lock-in A(x), phi(x): lambda="
                 f"{out['spatial']['wavelength_over_D']:.2f}D "
                 f"c/U={out['spatial']['phase_speed_over_U']:.2f}",
@@ -826,7 +911,7 @@ def make_figure(out, tr, cl_r, walls, xs, sp_cl, li_a, gam_a, gam_s, thr,
     c.set_ylabel("gamma^2 at f0", fontsize=7.5)
     c.set_title(f"lift-shear coherence at f0 (nseg="
                 f"{out['coherence']['nseg']}, thr={thr:.2f})", fontsize=8.5)
-    c.legend(fontsize=6.2, loc="upper right")
+    c.legend(fontsize=6.2, loc="center left")
     c.grid(alpha=0.25, lw=0.5)
 
     fig.suptitle("v1.17 wall-shear spectrum and lift coherence "
@@ -835,7 +920,11 @@ def make_figure(out, tr, cl_r, walls, xs, sp_cl, li_a, gam_a, gam_s, thr,
     out_png = FIGURES / "v117_tau_spectrum.png"
     fig.savefig(out_png, dpi=160)
     plt.close(fig)
-    print(f"figure -> {out_png.relative_to(ROOT)}", flush=True)
+    try:
+        shown = out_png.relative_to(ROOT)
+    except ValueError:
+        shown = out_png
+    print(f"figure -> {shown}", flush=True)
 
 
 def smoke() -> None:
