@@ -2,7 +2,7 @@
 
 从零实现**二维格子 Boltzmann（D2Q9 + BGK）**流体求解器：圆柱绕流卡门涡街，Re=50–200 参数扫描，升阻力系数与 Strouhal 数对照文献经验式。
 
-> 博远线上科研提案 N5 ｜ 流体/CFD ｜ 数值仿真 ｜ v1.17.0 ｜ 2026-12-17
+> 博远线上科研提案 N5 ｜ 流体/CFD ｜ 数值仿真 ｜ v1.18.0 ｜ 2026-12-29
 
 ## 方法
 
@@ -305,6 +305,25 @@ literature_st(250)=0.194032 定（824.606 步），实测 St=0.249013 ⇒ 脱落
 - 修正记录：波数扫描首版把上界写到 0.393（>k_nyq=π/20=0.157）且只扫正号，打印过 λ=1.70D 的混叠解；改有符号 k_d∈[−k_nyq,k_nyq] 后 4.74D，阈值不变（报告 §32.3）。
 - 边界：单档 no_slip、Re=250、Lz=6D、14 站（Δx=20 lu）、40T+30T、每 100 步采样。
 
+## v1.18 结果摘要（全轴 1-lu 壁面剪切场反演：局地相速、稳定行波段、传递函数与反射检验，2026-12-29）
+
+v1.17 只取了 14 个剖面站（Δx=20 lu）做 lock-in，把空间 Nyquist 压到 0.157 rad/lu。但
+`results/v117_tau_spectrum.npz` 本来就存了全长 320 个壁面节点（Δx=1 lu）的时程 ⇒ 本轮不跑 LBM，
+用全 320 点纯分析；14 站读数与 v1.17 逐位相同（max abs diff 0.0），wake R² 中位 0.982。
+
+| 实验 | 结论 |
+|---|---|
+| **E46 相位线性度** | wake [90,285] 196 点直线拟合 k=0.0835（λ=4.70D、c=1.166U）但残差 std **0.605 rad**（max 1.816）⇒ `phase_curved`；局地 k(x)（21 lu 窗）在 0.002–0.162 间起伏（x=125–160 平台 0.113–0.115，x=229 尖峰 0.1619）—— v1.17 的 4.74D 是弯曲相位的平均斜率。 |
+| **E46 稳定行波段** | 40 lu 最优窗 **[127,167]**：k=**0.11388 rad/lu**、λ=**55.17 lu=3.45D**、c=**0.08554=0.855U**、残差 **0.0056 rad**、amp 6.84e−6–1.09e−5（1.59×）⇒ `stable_travelling_band`；宽 30/40/50/60 的 k 极差 **1.19%** ⇒ `width_robust`。 |
+| **E46 对流速度归属** | 稳定段中心 x=147：u_cl(y=40)=0.09577、u_max=0.11851 ⇒ c/u_cl=**0.893**、c/u_max=0.722 ⇒ `closer_to_centerline`；v1.16 的 u_core 是剖面峰值（肩部 y≈13–16，非中心线），v1.17 的 1.004 = k 偏小 27%（×1.375）与 u 偏大 24%（×1.237）对消。 |
+| **E46 反射检验** | wake N=196 复点（n_obs=392）BIC：M1 单下行波 rel RSS 0.433 / BIC −9754.3；M2 入射+反射 0.422 / −9752.5（ΔBIC=**+1.8**、R=0.139）；M3 波+空间偏移 0.337 / −9840.9；M4 两下行波 0.305 / **−9874.1**（k1=0.085、k2=0.1175）⇒ `no_reflection_evidence`，winner M4；4 子段 3 段同判、仅 [110,275] `reflection_marginal`（R=0.173、ΔBIC=−4.3）。 |
+| **E46 谐波与传递函数** | 稳定带内 τ_+ 的 2f0 相位：k₂=0.2045、λ₂=1.92D、k₂/(2k₁)=0.898（−10.2%，容差 15%）⇒ `consistent_within_15pct`，c₂/c₁=1.11；传递函数 x=147：rel_amp=0.512、amp_norm=(A/mean)/A_Cl=**0.611**、相位延迟 **1.315 rad=0.209 周期**（14 站表与连续解缠在 npz/JSON）；free-slip 臂 τ_w≡0 无对照可做。 |
+
+- 12 项新单测（相位拟合/滑窗/局地 k/BIC/M1–M4 合成/判定/谐波/传递函数）⇒ 仓库合计 **288 项**。
+- 修正记录：v1.17 的「c/u_core=1.004」改记为 c/u_cl=0.893（中心线）/0.722（剖面峰值），不再写 ≈1；
+  「14 站 λ=4.74D」改记为弯曲相位平均斜率，稳定段 λ=3.45D（段宽稳健 1.19%，绝对不确定度未定）。
+- 边界：纯分析（无新 LBM）；单档 no_slip、Re=250、320 壁面点、wake [90,285]、40 lu 滑窗（156 窗）、21 lu 局地窗。
+
 ## 运行
 
 ```bash
@@ -318,7 +337,7 @@ bash run_all.sh        # 00 校验 → 01 Re 扫描 → 02 动画 → 03/04 收�
                        # → 17 v1.8 低 τ 精度校准（8 档剪切波）
                        # → 18 v1.9 强迫/边界消融（Re=400，trip 幅度/种子/无滑移/零扰动）
                        # → 19 v1.10 纯盒长分离（Re=250，Lz=4D/6D/8D 同 40T+10T 窗）
-python -m pytest tests/ -q   # 182 项
+python -m pytest tests/ -q   # 288 项
 python scripts/06_v13_deepening.py --figures-only   # 不重跑 CFD，只刷新 v1.3 JSON/图/CSV
 python scripts/08_3d_validation.py --figures-only   # 只从缓存刷新 v1.4 JSON/图/CSV
 python scripts/11_v15_3d_unstable.py --smoke         # Re=250 稳定性 + 展向谱自检
@@ -354,6 +373,8 @@ python scripts/23_v116_wallshear.py --run            # v1.16 壁面剪切沿程�
 python scripts/23_v116_wallshear.py --smoke          # v1.16 自检（τ_w 剖面 3 站 + 残差构造）
 python scripts/24_v117_tau_spectrum.py --run        # v1.17 τ_w 时空谱 + 升力相干（every=100，约 114 min）
 python scripts/24_v117_tau_spectrum.py --smoke      # v1.17 自检（Nyquist/混叠、lock-in、相干）
+python scripts/25_v118_dense_field.py               # v1.18 全轴 1-lu 场反演（纯分析，读 v117 npz，秒级）
+python scripts/25_v118_dense_field.py --smoke       # v1.18 自检（相位拟合/滑窗/BIC/谐波/传递函数）
 ```
 
 参考实现（参数对照基准）：Philip Mocz (2020) `latticeboltzmann-python`（Princeton 教学版）。
@@ -388,6 +409,8 @@ scripts/22             v1.14 阻塞解耦(Re=250；自由滑移 β 拉到无滑�
                        + v1.15 遍历性复核(B/C 拉到 90T；settle_ratio 末两窗/首两窗预登记判据)
 scripts/24             v1.17 τ_w 时空谱与升力谱相干(Re=250 no_slip 70T every=100；Nyquist/混叠审计
                        + 同步 Cl/Cd + lock-in/Welch γ²/置换检验波数扫描)
+scripts/25             v1.18 全轴 1-lu 壁面剪切场反演(纯分析，读 v117 npz 的 320 壁面点；相位线性度
+                       /40lu 稳定段/局地 k/对流归属/BIC 模型 M1–M4/2f0 谐波/传递函数)
 scripts/23             v1.16 壁面剪切独立核对(Re=250 no_slip 70T；τ_w 沿程 320 点 + 14 站剖面；
                        定常边界层动量积分残差 + 上下壁对称/差分阶数/口径禁止项)
 tests/                 格子恒等式/求解器/边界/测力/St/Bouzidi/海绵/MRT/谱/并行调度
@@ -402,7 +425,8 @@ tests/                 格子恒等式/求解器/边界/测力/St/Bouzidi/海绵
                        + v1.13 三档配对/联合标签 6 项 + v1.14 β 匹配/势流对消/
                          自洽反解/取窗敏感性/趋势/遍历判据 27 项
                        + v1.16 近壁剪切/动量积分/剔段/判定 11 项
-                       + v1.17 混叠/锁相/相干/置换检验 12 项（276 项）
+                       + v1.17 混叠/锁相/相干/置换检验 12 项
+                       + v1.18 相位拟合/滑窗/局地 k/BIC/波模型/谐波/传递 12 项（288 项）
 reports/               基准评测报告-N5.md / 工作记录-N5.md
 results/               baseline_metrics*.json + series_*.npz + v12_*.json / v12_cache/
                        + v13_*.json / v13_summary_tables.md / v13_cache/
@@ -416,12 +440,14 @@ results/               baseline_metrics*.json + series_*.npz + v12_*.json / v12_
                        + v114_blockmatch.json / v114_cache/（A/A'/B/C 四档）
                        + v116_wallshear.json / v116_wallshear.npz / v116_cache/（145 次采样）
                        + v117_tau_spectrum.json / .npz / v117_cache/（578 采样×320 τ + Cl/Cd）
+                       + v118_dense_field.json / .npz（全 320 点复振幅 + 局地 k + 传递函数 + 模型比较）
 figures/               涡量场/力时程/升力谱 + v12_*.png + v13_*.png + v14_*.png
                        + v15_*.png + v16_*.png + v17_*.png + v18_*.png
                        + v19_*.png + v110_*.png + v111_*.png（三档）+ v112_*.png
                        + v114_*.png + v115_settle.png（遍历性三面板）
                        + v116_wallshear.png（τ_w 双壁沿程 / 站位 / 逐段残差）
-                       + v117_tau_spectrum.png（谱峰 / 锁相幅相 / 相干）+ GIF
+                       + v117_tau_spectrum.png（谱峰 / 锁相幅相 / 相干）
+                       + v118_dense_field.png（幅相+传递相位 / 局地 k / 模型 rel_rss·BIC 四面板）+ GIF
 ```
 
 ## 未做项（如实标注）
@@ -488,5 +514,10 @@ figures/               涡量场/力时程/升力谱 + v12_*.png + v13_*.png + v
   （R²中位 0.836）；γ²(Cl,τ_−)@f0 中位 0.9984（14/14 站）⇒ `coherent`，但 γ²(Cl,τ_+)=0.9909
   也高 ⇒ 主次只能靠 R²/幅值；空间下行波 λ=4.74D、c=1.176U=1.004×u_core，置换 p=0.005，
   相位不匀/幅度回升提示反射 ⇒ λ/c 仅 ±10–20% 量级（报告 §32）。
-  **仍未做**：加密站点（Δx=10 lu）或双波拟合去反射、传递函数 A(x)e^{iφ(x)} 的纯分析、
-  Re=350 的 c/u_core 与 λ/D、慢振荡周期。
+  ~~加密站点（Δx=10 lu）或双波拟合去反射、传递函数 A(x)e^{iφ(x)} 的纯分析~~ → **v1.18 已做
+  （纯分析、零重跑）**（E46）：v117 npz 本就有全 320 点（Δx=1 lu），14 站是自设限制；全轴反演得
+  wake 相位弯曲（残差 0.605 rad）、40 lu 稳定段 [127,167] k=0.1139/λ=3.45D/c=0.855U、反射假说
+  不被支持（ΔBIC=+1.8、R=0.139；winner=M4 两下行波）、2f0 谐波 k₂≈2k₁（−10.2%）、τ_−/Cl 传递
+  函数（x=147 amp_norm=0.611、相位延迟 1.315 rad）；并纠正 v1.17 的 c/u_core=1.004 →
+  c/u_cl=0.893、c/u_max=0.722（报告 §33）。**仍未做**：Re=350/400 的 c/u_cl 与 λ/D（需重跑）、
+  出口段（x≥250）反射排查（需移动 sponge 重跑）、长记录段下稳定段位置是否漂移、慢振荡周期。

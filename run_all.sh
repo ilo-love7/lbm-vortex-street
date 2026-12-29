@@ -45,6 +45,8 @@ echo "======== 23 v1.16 壁面剪切独立核对（Re=250 no_slip 40T+30T；τ_w
 "$PY" scripts/23_v116_wallshear.py --run
 echo "======== 24 v1.17 τ_w 时空谱与升力谱相干（Re=250 no_slip 40T+30T；every=100；约 114 min）========"
 "$PY" scripts/24_v117_tau_spectrum.py --run
+echo "======== 25 v1.18 全轴 1-lu 壁面剪切场反演（纯分析，读 v117 npz；秒级）========"
+"$PY" scripts/25_v118_dense_field.py
 echo "全部完成。结果见 results/ 与 figures/"
 # 增量语义：06/08/11/12/13/14 逐 case 断点缓存，重跑只补缺失；--force 清缓存全量重算；
 #          --figures-only 只从缓存刷新 JSON/图/CSV，不重跑 CFD。
@@ -107,3 +109,9 @@ echo "全部完成。结果见 results/ 与 figures/"
 #    解（首版把上界写到 0.393 且正负号写反，打印过 λ=1.70D）。有序度 r 要配置换检验，
 #    随机相位零分布中位 0.60/p95 0.74。相干 γ² 只按该 bin 功率归一，必须并报 R² 与幅值
 #    （τ_+ 的 γ²=0.991 但 R²=0.029）。--smoke 仅跑纯函数；长跑每 50 样本写断点 npz。
+# 25 v1.18：纯分析、不跑 LBM，读 results/v117_tau_spectrum.npz（必须已有 24 的产物）；秒级完成。
+#    全 320 壁面点（Δx=1 lu）lock-in，k_nyq=π（14 站只有 0.157）；判据见报告 §33：wake 相位残差
+#    0.605 rad ⇒ phase_curved；40 lu 稳定段 [127,167] k=0.11388/λ=3.45D/c=0.855U；BIC 模型 M1–M4，
+#    反射不支持（ΔBIC=+1.8、R=0.139）、winner M4 两下行波；2f0 谐波 k₂/(2k₁)=0.898；传递函数 x=147
+#    amp_norm=0.611/相位延迟 1.315 rad。v1.16 的 u_core 是剖面峰值不是中心线（u_cl 在 y=40）：
+#    c/u_cl=0.893、c/u_max=0.722；v1.17 的 1.004 是 k 低估 27% 与 u 高估 24% 对消。
